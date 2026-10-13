@@ -32,7 +32,7 @@ skills_dir = "/etc/google-cloud-task/skills"
 # Override from the shell (not --ae, which never reaches the containers) to test no-metadata mode:
 #   AGENT_AVAILABLE_ROLES=none EXPECT_AGENT_METADATA_DISABLED=true uv run harbor run ... -a oracle
 AGENT_AVAILABLE_ROLES = "${AGENT_AVAILABLE_ROLES:-inRole:roles/storage.objectViewer}"
-ALLOW_IDENTITY_TOKENS = "false"
+IDENTITY_ENDPOINT_ENABLED = "false"
 GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
 GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
 GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"

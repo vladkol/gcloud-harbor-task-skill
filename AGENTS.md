@@ -27,9 +27,10 @@ Shared infrastructure, which must be byte-identical in the template and every ex
 ## Invariants: do not break these
 
 - **No unrestricted credential reaches `main`.** `GOOGLE_ADC_JSON` goes only to `metadata`, `google-mcp-proxy` and `cleanup`. Only trial-scoped API keys restricted to a single non-project API (such as `DEVELOPERKNOWLEDGE_API_KEY` restricted to `developerknowledge.googleapis.com`) may be provisioned into `agent_env.sh`, and they must be recorded in `/handoff/api_keys.txt` and deleted in Stage 3.3 and `cleanup`. No secrets in `--ae`.
+- **One trial identity.** `GOOGLE_TASK_RUNNER_SA` (empty, `auto`, or an email) decides whose tokens every container gets; `metadata`, `cleanup` and `google-mcp-proxy` all go through `environment/metadata/task_identity.py`. Never mint a token from `GOOGLE_ADC_JSON` directly in new code, never create service account keys, never grant `roles/owner`, and never put a trial suffix on the runner account (suffix-keyed cleanup must not delete it).
 - **Downscoping everywhere.** The agent's power is exactly `AGENT_AVAILABLE_ROLES` (plus the predict-only role when `AGENT_GEMINI_PLATFORM_INFERENCE` is on). Admin tokens exist only before `.provision_done`, only for the provision container's IP, and are wiped from memory afterwards.
 - **The identity endpoint returns 404 (not 403) when disabled.** gcloud fetches an ID token on every credential refresh and crashes on 403.
-- **Never put boolean or config values under env names matching `KEY|SECRET|TOKEN(?!S)|PASSWORD|CREDENTIAL|AUTH`.** Harbor redacts those values throughout trial files. That is why it's `ALLOW_IDENTITY_TOKENS` (plural).
+- **Never put boolean or config values under env names matching `KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH`.** Harbor (`is_sensitive_env_key`) redacts those values throughout trial files. That is why the identity-token switch is `IDENTITY_ENDPOINT_ENABLED` (no `TOKEN` substring).
 - **`[environment.env]` beats the shell.** Switchable values must be written `KEY = "${KEY:-default}"`.
 - **`AGY_ADC_AUTH` is exported, never passed with `--ae`.** Its name matches `AUTH`, so `--ae` would make Harbor redact every literal `true` in the trial files. `task.toml` can't set it either: `[environment.env]` reaches Compose, not the harness.
 - **Agent model inference is one switch.** `AGENT_GEMINI_PLATFORM_INFERENCE` (Compose default: the host's `AGY_ADC_AUTH`) makes `metadata` append the predict-only role and makes `provision` enable `aiplatform.googleapis.com`. Don't add inference roles to tasks' `AGENT_AVAILABLE_ROLES`, and keep the template's `task.toml` default empty so the fallback works.
@@ -55,8 +56,8 @@ Shared infrastructure, which must be byte-identical in the template and every ex
 
 ## Testing
 
-- **Use a disposable project** for every validation. Export `GOOGLE_ADC_JSON`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION`, and `PODMAN_COMPOSE_WARNING_LOGS=false` when using Podman's shim.
-- **Oracle runs** of all three examples: `uv run harbor run -p examples/<task> -e docker -a oracle -y --force-build`. Expect `reward = 1.0`.
+- **Use a disposable project** for every validation. Export `GOOGLE_ADC_JSON`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION`, and `PODMAN_COMPOSE_WARNING_LOGS=false` when using Podman's shim. Validate shared-infrastructure changes both without and with `GOOGLE_TASK_RUNNER_SA=auto`.
+- **Oracle runs** of all examples: `uv run harbor run -p examples/<task> -e docker -a oracle -y --force-build`. Expect `reward = 1.0`.
 - **Agent run** (Antigravity CLI over ADC): `export AGY_ADC_AUTH=true`, then `uv run harbor run -p examples/<task> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y`. Check that `/handoff/provision.log` says `aiplatform.googleapis.com` was enabled, `agent/trajectory.json` has model steps (no `PERMISSION_DENIED`), and `grep -rl '\[REDACTED\]' jobs/<job>` doesn't hit JSON booleans.
 - **After each run,** confirm nothing is left: `gcloud run services list`, `gcloud artifacts repositories list`, `gcloud iam service-accounts list`, `gcloud secrets list`, `gcloud storage buckets list`, filtered by the task's resource prefixes.
 - **Shutdown safety net:** force a failure after provisioning (for example, leave `PODMAN_COMPOSE_WARNING_LOGS` unset so the agent install fails). Then confirm the `cleanup` service deleted everything.

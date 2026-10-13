@@ -8,11 +8,12 @@
 #   1. `terraform destroy` on /handoff/tfstate (Terraform-provisioned tasks)
 #   2. `/provision/cleanup.sh` if the task ships one (gcloud-provisioned tasks)
 #
-# Credentials come from this container's own GOOGLE_ADC_JSON (downscoped to
-# ADMIN_AVAILABLE_ROLES); the agent has no route to this container.
+# Credentials come from this container's own GOOGLE_ADC_JSON (or the runner service account
+# impersonated from it, GOOGLE_TASK_RUNNER_SA), downscoped to ADMIN_AVAILABLE_ROLES; the agent
+# has no route to this container.
 set -uo pipefail
 
-export PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party
+export PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task
 TOKEN_FILE=/tmp/cleanup-token
 
 log() { echo "[cleanup] $*" >&2; }

@@ -23,6 +23,7 @@ skills/create-google-cloud-task/     # the agent skill
 examples/                            # complete, runnable example tasks
 ├── gcs-bucket/                      #   simple: gcloud provisioning + cleanup.sh
 ├── cloud-run-troubleshoot/          #   complex: Terraform, packaged Python app, multiple obstacles
+├── cloud-run-deploy-hermes-ssh/     #   open-ended: agent picks the workload (Cloud Run instance), SSH-only, Gemini
 └── google-cloud-permissions-audit/  #   sandbox-boundary checks (metadata lockdown, identity tokens)
 scripts/
 ├── check-shared-infra.sh            # shared files identical to the template in every example?
@@ -105,7 +106,7 @@ How it works, briefly (details in [`google-mcp.md`](skills/create-google-cloud-t
 - **Three authentication classes for MCP servers:**
   - `credentials: "api_key"` (e.g. `google-developer-knowledge`): Stage 1 provisions a trial-scoped API key restricted exclusively to the server's API (`developerknowledge.googleapis.com`) and exports its standard variable (`DEVELOPERKNOWLEDGE_API_KEY`) in `main` (deleted automatically in Stage 3.3 and shutdown cleanup). This allows both `google-mcp-proxy` and direct domain calls (such as `retrieving-developer-knowledge`'s REST fallback) to work without ever giving `main` an unrestricted token.
   - `credentials: "agent"` (default; e.g. `bigquery`, `cloud-run`, `storage`, `logging`, …): requires IAM OAuth 2.0 access tokens (`Authorization: Bearer <token>` + `X-Goog-User-Project`) and rejects API keys. Uses the agent's own downscoped token, so MCP can never exceed `AGENT_AVAILABLE_ROLES`.
-  - Custom MCP servers on Cloud Run: require OIDC identity tokens (`gcloud auth print-identity-token`, enabled via `ALLOW_IDENTITY_TOKENS = "true"`).
+  - Custom MCP servers on Cloud Run: require OIDC identity tokens (`gcloud auth print-identity-token`, enabled via `IDENTITY_ENDPOINT_ENABLED = "true"`).
 - **Skills & plugins:** `task.toml` sets `skills_dir = "/etc/google-cloud-task/skills"`. You can bundle skills/plugins directly inside a task (`provision/skills/` or `provision/plugins/`), toggle `GOOGLE_CLOUD_DEVELOPER_PLUGIN` (`true` or a custom GitHub tree URL), or pass `--skill <path-or-url>` to `harbor run`.
 - **Why two switches for MCP:** Harbor doesn't tell the containers which `--mcp-config` files you passed. `GOOGLE_MCP_SERVERS` tells provisioning which APIs/keys to enable, and tells the proxy what to allow.
 

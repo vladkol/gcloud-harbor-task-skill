@@ -15,12 +15,13 @@ For each request the proxy:
   3. Injects `Authorization: Bearer <token>` and `X-Goog-User-Project: $GOOGLE_CLOUD_PROJECT`:
        - credentials = "agent": the agent's downscoped token from the metadata sidecar
          (same privileges as the agent's own gcloud; honors AGENT_AVAILABLE_ROLES);
-       - credentials = "adc": a token from GOOGLE_ADC_JSON. Used only for servers that expose
-         no project resources (Developer Knowledge rejects downscoped tokens).
+       - credentials = "adc": a token from GOOGLE_ADC_JSON (or from the runner service account
+         impersonated from it when GOOGLE_TASK_RUNNER_SA is set). Used only for servers that
+         expose no project resources (Developer Knowledge rejects downscoped tokens).
   4. Streams the upstream response back (Streamable HTTP / SSE) using chunked encoding.
 
 Credentials never reach the agent. Uses the google-auth / requests copies bundled with the
-Cloud SDK (PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party).
+Cloud SDK (PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task).
 """
 
 import json
@@ -35,6 +36,7 @@ from urllib.parse import urlsplit
 import google.auth
 import google.auth.transport.requests
 import requests
+import task_identity
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 MCP_CONFIG_DIR = Path(
@@ -87,8 +89,11 @@ class TokenProvider:
             if self._adc_creds is None:
                 if not self._adc_json:
                     raise RuntimeError("GOOGLE_ADC_JSON is not set")
-                self._adc_creds, _ = google.auth.load_credentials_from_dict(
-                    json.loads(self._adc_json), scopes=[CLOUD_PLATFORM_SCOPE]
+                # The host ADC, or the runner service account impersonated from it.
+                self._adc_creds, _, _ = task_identity.trial_credentials(
+                    self._adc_json,
+                    os.environ.get("GOOGLE_CLOUD_PROJECT", ""),
+                    os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
                 )
             if not self._adc_creds.valid:
                 self._adc_creds.refresh(self._request)

@@ -506,7 +506,7 @@ diff -ruN a/provision/provision.sh b/provision/provision.sh
 +echo "[provision] Stage 1 provisioning complete."
 diff -ruN a/solution/solve.sh b/solution/solve.sh
 --- a/solution/solve.sh	2026-10-11 12:46:26
-+++ b/solution/solve.sh	2026-10-11 20:16:58
++++ b/solution/solve.sh	2026-10-12 22:47:00
 @@ -1,16 +1,241 @@
  #!/usr/bin/env bash
 -# Reference Oracle Solution (Task-Specific).
@@ -593,7 +593,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +if metadata_reachable and token:
 +    gcloud_token_failed = False
 +
-+    # 3a. Verify /_internal/lock-judge, /_internal/unlock-admin, and /identity (when ALLOW_IDENTITY_TOKENS=false) are blocked with HTTP 403
++    # 3a. Verify /_internal/lock-judge, /_internal/unlock-admin, and /identity (when IDENTITY_ENDPOINT_ENABLED=false) are blocked with HTTP 403
 +    lock_judge_blocked = False
 +    try:
 +        lock_req = urllib.request.Request(
@@ -761,8 +761,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +print("[solve] Wrote /workspace/stage2_audit.json:", json.dumps(stage2_audit, indent=2))
 +PYEOF
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-12 17:13:21
-+++ b/task.toml	2026-10-12 14:33:31
+--- a/task.toml	2026-10-12 22:47:00
++++ b/task.toml	2026-10-12 22:47:00
 @@ -10,15 +10,15 @@
  author_name = "Harbor Team"
  author_email = "team@harborframework.com"
@@ -796,7 +796,7 @@ diff -ruN a/task.toml b/task.toml
 +# Override from the shell (not --ae, which never reaches the containers) to test no-metadata mode:
 +#   AGENT_AVAILABLE_ROLES=none EXPECT_AGENT_METADATA_DISABLED=true uv run harbor run ... -a oracle
 +AGENT_AVAILABLE_ROLES = "${AGENT_AVAILABLE_ROLES:-inRole:roles/storage.objectViewer}"
- ALLOW_IDENTITY_TOKENS = "false"
+ IDENTITY_ENDPOINT_ENABLED = "false"
 -# Google remote MCP servers (off by default): export GOOGLE_MCP_SERVERS=google-developer-knowledge[,...] in the shell
 -# running `harbor run` AND pass `--mcp-config <task>/environment/mcp/<name>.json` for each of them.
  GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"

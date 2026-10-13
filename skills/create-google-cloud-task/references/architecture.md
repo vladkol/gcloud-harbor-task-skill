@@ -33,8 +33,9 @@ The separate verifier (`tests/docker-compose.yaml`) is another stack: its own `m
 ## 2. Credentials model
 
 - **Only three containers ever hold `GOOGLE_ADC_JSON`:** `metadata`, `google-mcp-proxy`, and `cleanup`. The agent never sees it, and no container exposes it over the network.
+- **Trial identity (`GOOGLE_TASK_RUNNER_SA`).** Empty (default): every token is derived from the host ADC. `auto` or a service account email: `environment/metadata/task_identity.py` impersonates a project-local runner service account from the host ADC, and every token (all stages, `cleanup`, the MCP proxy) belongs to it. `auto` first creates `harbor-task-runner@<project>`, grants it `roles/editor`, `roles/iam.securityAdmin` and `roles/iap.tunnelResourceAccessor`, and grants the ADC principal `roles/iam.serviceAccountTokenCreator` on it (idempotent, safe under concurrent trials). The emulator then reports the runner's email as the instance identity, and identity tokens are minted for it with the requested audience. Why it exists: tools that act *as the principal*, such as OS Login for Cloud Run / Compute SSH, reject principals outside the project's organization without an org-level `roles/compute.osLoginExternalUser` grant, and a Credential Access Boundary can't add that. A service account created in the project is inside the organization. No service account key is ever created; the host ADC remains the root credential and stays in the same three containers.
 - **Downscoping.** `metadata` (`environment/metadata/server.py`) mints tokens with a **Credential Access Boundary** over the project:
-  - `ADMIN_AVAILABLE_ROLES`, default `inRole:roles/owner,inRole:roles/editor,inRole:roles/storage.admin`: Stage 1 and Stage 3.1/3.3.
+  - `ADMIN_AVAILABLE_ROLES`, default `inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor`: Stage 1 and Stage 3.1/3.3. No `roles/owner`: `iam.securityAdmin` covers project and resource-level `setIamPolicy`.
   - `AGENT_AVAILABLE_ROLES`, set per task in `task.toml`: Stage 2. `none` disables the metadata server for the agent, using `unreachable` routes to both `169.254.169.254` and the sidecar IP. For troubleshooting tasks, use `inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin` (and verify least privilege on the workload's runtime service account in Stage 3); for narrower tasks that omit `roles/editor`, always include `inRole:roles/serviceusage.serviceUsageConsumer` so `--billing-project` / `X-Goog-User-Project` calls succeed.
   - `JUDGE_AVAILABLE_ROLES`, default `viewer` + `storage.objectViewer` + `aiplatform.user`: Stage 3.2.
   - `AGENT_GEMINI_PLATFORM_INFERENCE=true` appends `inRole:roles/aiplatform.rapidevalServiceAgent` to the agent roles (not when they are `none`). That role holds a single permission, `aiplatform.endpoints.predict`, which grants model inference for Antigravity CLI in ADC mode without allowing resource creation. Compose defaults the switch to the host's `AGY_ADC_AUTH`.
@@ -44,9 +45,9 @@ The separate verifier (`tests/docker-compose.yaml`) is another stack: its own `m
   - After `.provision_done`, the admin and judge credential sets are wiped from memory, `.provision_ip` is deleted, and the mode is locked to `agent`.
   - `/_internal/lock-judge` and `/_internal/unlock-admin` are rejected unless `INITIAL_METADATA_MODE=admin`, which only the verifier stack uses.
 - **Verifier stack:** starts in admin mode. Stage 3.2 locks it to judge roles with a one-time secret, and Stage 3.3 unlocks admin with the same secret. The secret is never exported to the judge process.
-- **Identity tokens:** `/computeMetadata/v1/instance/service-accounts/*/identity` works only with `ALLOW_IDENTITY_TOKENS=true`.
+- **Identity tokens:** `/computeMetadata/v1/instance/service-accounts/*/identity` works only with `IDENTITY_ENDPOINT_ENABLED=true`.
   - When disabled it returns **HTTP 404, not 403**. gcloud fetches an ID token on *every* credential refresh, including `gcloud auth print-access-token`. It tolerates a 404 there, but a 403 makes it raise `MetadataServerException`, which breaks every gcloud command.
-  - The variable name is plural on purpose: Harbor redacts values of env keys that match `TOKEN(?!S)` across the whole trial directory, which would turn `"true"` into `[REDACTED]` inside JSON files.
+  - The variable name avoids `TOKEN` on purpose: Harbor redacts values of env keys that match `KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH` across the whole trial directory, which would turn `"true"` into `[REDACTED]` inside JSON files.
 - **Host gateway:** `main` routes `host.containers.internal` to `unreachable`, so the agent can't reach services on your machine.
 
 ## 3. Stage 1: provisioning (`provision` service)
@@ -121,7 +122,7 @@ Harbor's lifecycle in separate-verifier mode (`src/harbor/trial/single_step.py`)
 ## 6. Harbor interactions and gotchas
 
 - **`[environment.env]` overrides the shell environment.** A literal value in `task.toml` always wins over an exported variable. Use `KEY = "${KEY:-default}"` to keep a value switchable from the shell. `--ae` only reaches the agent process, not the containers.
-- **Secret redaction:** Harbor redacts the values of agent and verifier env keys that match `KEY|SECRET|TOKEN(?!S)|PASSWORD|CREDENTIAL|AUTH` throughout the trial directory. Never pass boolean flags under such names.
+- **Secret redaction:** Harbor redacts the values of agent and verifier env keys that match `KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH` throughout the trial directory. Never pass boolean flags under such names.
   - That includes Antigravity CLI's `AGY_ADC_AUTH`. `--ae AGY_ADC_AUTH=true` would turn every literal `true` in the trial's text files into `[REDACTED]`. **Export it in the shell instead.** The harness reads `--ae` first, then the Harbor process environment, which Harbor doesn't scrub.
 - **`task.toml` can't configure the agent harness.** `[environment.env]` only reaches the `docker compose` processes. Harness switches such as `AGY_ADC_AUTH` must be in the environment of the `harbor run` process. That's why Compose derives `AGENT_GEMINI_PLATFORM_INFERENCE` from the host's `AGY_ADC_AUTH`, and why the template's `task.toml` keeps it empty by default (`"${AGENT_GEMINI_PLATFORM_INFERENCE:-}"`): a resolved `"false"` would block that fallback.
 - **Image cache:** images are keyed by the `environment/` content hash. Use `--force-build` after changing shared infrastructure.
@@ -137,7 +138,7 @@ If a trial stops before Stage 3.3 (agent install errors, crashes, Ctrl-C, a manu
   - **Early failure:** Harbor stops the whole environment at once. `cleanup` has `depends_on: main`, so Compose stops it **before** `main`; the marker is absent and it deletes everything.
   - Stopping `main` alone does not stop `cleanup`.
 - **What it deletes:**
-  - mints its own admin token (`google-cloud-admin-token.py`: `GOOGLE_ADC_JSON` downscoped to `ADMIN_AVAILABLE_ROLES`)
+  - mints its own admin token (`google-cloud-admin-token.py`: `GOOGLE_ADC_JSON`, or the runner service account impersonated from it, downscoped to `ADMIN_AVAILABLE_ROLES`)
   - runs `terraform destroy` on `/handoff/tfstate`
   - runs `/provision/cleanup.sh` if the task ships one, with `provision_env.sh` and `agent_env.sh` sourced
   - deletes any trial-scoped API keys recorded in `/handoff/api_keys.txt`

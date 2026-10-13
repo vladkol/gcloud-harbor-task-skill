@@ -908,8 +908,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +cat /workspace/health_response.json
 +echo "Cloud Run remediation complete."
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-12 17:13:21
-+++ b/task.toml	2026-10-12 17:13:41
+--- a/task.toml	2026-10-12 22:47:00
++++ b/task.toml	2026-10-12 22:47:00
 @@ -11,12 +11,15 @@
  author_email = "team@harborframework.com"
  difficulty = "medium"
@@ -922,7 +922,7 @@ diff -ruN a/task.toml b/task.toml
  environment_mode = "separate"
  
 +[verifier.env]
-+ALLOW_IDENTITY_TOKENS = "true"
++IDENTITY_ENDPOINT_ENABLED = "true"
 +
  [agent]
  timeout_sec = 600.0
@@ -936,11 +936,11 @@ diff -ruN a/task.toml b/task.toml
 -# - When not using `roles/editor`, include `inRole:roles/serviceusage.serviceUsageConsumer` so `--billing-project` / `X-Goog-User-Project` calls work.
 -AGENT_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer"
 -# Set to "true" (in [environment.env] and [verifier.env]) only if the task requires `gcloud auth print-identity-token`.
--ALLOW_IDENTITY_TOKENS = "false"
+-IDENTITY_ENDPOINT_ENABLED = "false"
 -# Google remote MCP servers (off by default): export GOOGLE_MCP_SERVERS=google-developer-knowledge[,...] in the shell
 -# running `harbor run` AND pass `--mcp-config <task>/environment/mcp/<name>.json` for each of them.
 +AGENT_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin"
-+ALLOW_IDENTITY_TOKENS = "true"
++IDENTITY_ENDPOINT_ENABLED = "true"
  GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
 -# Optional Google Cloud Developer plugin / skills (off by default): set to "true" for the official
 -# `google-cloud-developer` plugin, to a GitHub tree URL / fork, or to "local" with GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH.

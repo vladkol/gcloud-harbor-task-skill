@@ -53,7 +53,7 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/b
 RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
-    'for _ in $(seq 1 60); do' \
+    'for _ in $(seq 1 720); do' \
     '  META_IP="$(getent ahostsv4 metadata | awk '\''NR==1 {print $1}'\'' || true)"' \
     '  if [ -n "${META_IP}" ]; then' \
     '    ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true' \

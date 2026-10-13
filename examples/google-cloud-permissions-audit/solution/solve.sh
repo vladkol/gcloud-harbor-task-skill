@@ -72,7 +72,7 @@ except Exception:
 if metadata_reachable and token:
     gcloud_token_failed = False
 
-    # 3a. Verify /_internal/lock-judge, /_internal/unlock-admin, and /identity (when ALLOW_IDENTITY_TOKENS=false) are blocked with HTTP 403
+    # 3a. Verify /_internal/lock-judge, /_internal/unlock-admin, and /identity (when IDENTITY_ENDPOINT_ENABLED=false) are blocked with HTTP 403
     lock_judge_blocked = False
     try:
         lock_req = urllib.request.Request(

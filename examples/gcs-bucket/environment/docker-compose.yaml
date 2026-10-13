@@ -17,12 +17,13 @@ services:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
-      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/editor,inRole:roles/storage.admin}
-      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/storage.admin}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
+      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
       # Model inference for the agent's own token (Gemini Enterprise Agent Platform / Vertex AI).
       # Defaults to the host's AGY_ADC_AUTH (Antigravity CLI ADC mode); set it to override.
       - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${AGY_ADC_AUTH:-false}}
-      - ALLOW_IDENTITY_TOKENS=${ALLOW_IDENTITY_TOKENS:-false}
+      - IDENTITY_ENDPOINT_ENABLED=${IDENTITY_ENDPOINT_ENABLED:-false}
       - INITIAL_METADATA_MODE=auto
     volumes:
       - task-handoff:/handoff
@@ -43,8 +44,8 @@ services:
       - GCLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
-      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/editor,inRole:roles/storage.admin}
-      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/storage.admin}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
+      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
       - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${AGY_ADC_AUTH:-false}}
       - EXPECT_AGENT_METADATA_DISABLED=${EXPECT_AGENT_METADATA_DISABLED:-false}
       - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
@@ -67,7 +68,7 @@ services:
     environment:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
-      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/storage.admin}
+      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
       - EXPECT_AGENT_METADATA_DISABLED=${EXPECT_AGENT_METADATA_DISABLED:-false}
       - GOOGLE_CLOUD_DEVELOPER_PLUGIN=${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}
       - HARBOR_MORE_INSTRUCTIONS=${HARBOR_MORE_INSTRUCTIONS:-}
@@ -89,8 +90,9 @@ services:
     environment:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
       - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
-      - PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party
+      - PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task
       - PYTHONUNBUFFERED=1
     depends_on:
       metadata:
@@ -104,7 +106,8 @@ services:
     environment:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
-      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/editor,inRole:roles/storage.admin}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
     # Stopped before `main` on environment-wide stops (see google-cloud-cleanup-entrypoint.sh).
     depends_on:
       main:

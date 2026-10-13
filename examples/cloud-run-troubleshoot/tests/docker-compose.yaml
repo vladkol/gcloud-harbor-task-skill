@@ -13,9 +13,10 @@ services:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
-      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/editor,inRole:roles/storage.admin}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
       - JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user}
-      - ALLOW_IDENTITY_TOKENS=${ALLOW_IDENTITY_TOKENS:-false}
+      - IDENTITY_ENDPOINT_ENABLED=${IDENTITY_ENDPOINT_ENABLED:-false}
       - INITIAL_METADATA_MODE=admin
     networks:
       default:
@@ -41,6 +42,6 @@ services:
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
       - JUDGE_MODEL=${JUDGE_MODEL:-gemini-3.8-flash}
       - JUDGE_THINKING_LEVEL=${JUDGE_THINKING_LEVEL:-low}
-      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/owner,inRole:roles/editor,inRole:roles/storage.admin}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
       - JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user}
     command: ["sleep", "infinity"]

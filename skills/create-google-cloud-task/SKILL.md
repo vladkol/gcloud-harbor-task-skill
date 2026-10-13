@@ -20,7 +20,7 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
 
 | Service | Role | Holds credentials? |
 |---|---|---|
-| `metadata` | GCE metadata-server emulator; serves **downscoped** tokens (Credential Access Boundary) per stage | yes (`GOOGLE_ADC_JSON`) |
+| `metadata` | GCE metadata-server emulator; serves **downscoped** tokens (Credential Access Boundary) per stage, for the host ADC or, with `GOOGLE_TASK_RUNNER_SA`, a project-local runner service account impersonated from it | yes (`GOOGLE_ADC_JSON`) |
 | `provision` | **Stage 1**: runs `provision/provision.sh` with `ADMIN_AVAILABLE_ROLES` | no (tokens from `metadata`) |
 | `main` | **Stage 2**: the agent's container, with `AGENT_AVAILABLE_ROLES` only | no |
 | `google-mcp-proxy` | Optional Google remote MCP servers; injects tokens so the agent never sees them | yes |
@@ -49,7 +49,7 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
    - In `[environment.env]`, set `AGENT_AVAILABLE_ROLES` to `inRole:roles/<role>` entries (or `"none"`):
      - For **troubleshooting / incident-response tasks** (such as `cloud-run-troubleshoot`), grant `"inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin"` so the agent is not blocked on diagnostic calls (`gcloud policy-troubleshoot iam`, `--billing-project`) or resource-level `setIamPolicy` bindings (`roles/resourcemanager.projectIamAdmin` only covers project-level IAM; `roles/iam.securityAdmin` covers resource-level `setIamPolicy` across secrets, Cloud Run services, service accounts, buckets, etc.). Enforce least-privilege requirements on the **workload's runtime service account and target resources** in `tests/verify.sh` and `tests/rubric.md`.
      - For **narrow resource tasks** that do not include `roles/editor` (such as `gcs-bucket`), always include `inRole:roles/serviceusage.serviceUsageConsumer` alongside `inRole:roles/viewer` and the service role so commands passing `--billing-project` or `X-Goog-User-Project` do not fail with `USER_PROJECT_DENIED`.
-   - Set `ALLOW_IDENTITY_TOKENS = "true"` (in `[environment.env]` **and** `[verifier.env]`) only if the agent or verifier must call authenticated Cloud Run / Cloud Functions URLs.
+   - Set `IDENTITY_ENDPOINT_ENABLED = "true"` (in `[environment.env]` **and** `[verifier.env]`) only if the agent or verifier must call authenticated Cloud Run / Cloud Functions URLs.
    - Keep `skills_dir = "/etc/google-cloud-task/skills"` in `[environment]`, and keep `GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"`, `GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"`, and `HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"` in `[environment.env]`. Never hard-code values that should come from the shell: `[environment.env]` overrides the shell, and `${VAR:-default}` is how to keep them switchable.
    - Keep `AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"` (empty, so it follows the host's `AGY_ADC_AUTH`). Don't add an inference role to `AGENT_AVAILABLE_ROLES` yourself: the switch adds the predict-only role when the agent's model runs on the project. Hard-code `"true"` only if the task's own goal needs Gemini.
    - Set the timeouts.
@@ -103,6 +103,9 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
 
    # Optional: required if running antigravity-cli with Gemini in Agent Platform
    export AGY_ADC_AUTH=true
+   # Optional: run every trial as a project-local service account (harbor-task-runner@<project>).
+   # Needed for SSH / OS Login tasks when your ADC user is outside the project's organization.
+   export GOOGLE_TASK_RUNNER_SA=auto
    ```
 
 ## How to write instructions
@@ -146,7 +149,7 @@ These constraints apply unless the user asked to do it differently:
 
 - [ ] Shared files are identical to the template (`scripts/check-shared-infra.sh` when working in this repo).
 - [ ] Every resource name contains `RESOURCE_SUFFIX`; gcloud-provisioned resources have a `provision/cleanup.sh`.
-- [ ] `AGENT_AVAILABLE_ROLES` is least privilege; `ALLOW_IDENTITY_TOKENS` is only on if needed; `skills_dir`, `GOOGLE_MCP_SERVERS`, `GOOGLE_CLOUD_DEVELOPER_PLUGIN`, `HARBOR_MORE_INSTRUCTIONS`, and `AGENT_GEMINI_PLATFORM_INFERENCE` are kept in `task.toml`.
+- [ ] `AGENT_AVAILABLE_ROLES` is least privilege; `IDENTITY_ENDPOINT_ENABLED` is only on if needed; `skills_dir`, `GOOGLE_MCP_SERVERS`, `GOOGLE_CLOUD_DEVELOPER_PLUGIN`, `HARBOR_MORE_INSTRUCTIONS`, and `AGENT_GEMINI_PLATFORM_INFERENCE` are kept in `task.toml`.
 - [ ] The oracle run gives `reward = 1.0`, and the project has no leftover resources afterwards.
 - [ ] `instruction.md` mentions no credential plumbing and no verifier internals.
 - [ ] The task's `README.md` and your response to the user include the required environment variables (`GOOGLE_ADC_JSON`, `GOOGLE_CLOUD_PROJECT=my-sandbox-project`, `GOOGLE_CLOUD_REGION=my-region`) and optional `AGY_ADC_AUTH=true`, noting that the first three are required.

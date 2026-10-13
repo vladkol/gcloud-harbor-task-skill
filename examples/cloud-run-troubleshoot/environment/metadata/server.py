@@ -17,6 +17,10 @@ Supports:
 4. AGENT_GEMINI_PLATFORM_INFERENCE=true adds GEMINI_PLATFORM_INFERENCE_ROLE to the agent roles,
    so an agent can call Gemini Enterprise Agent Platform (Vertex AI) models with its own
    downscoped token (for example Antigravity CLI with AGY_ADC_AUTH=true).
+5. GOOGLE_TASK_RUNNER_SA (see task_identity.py): every token is minted for a project-local
+   runner service account impersonated from the host ADC instead of the host ADC itself
+   ("auto" creates and grants `harbor-task-runner@<project>`). The instance identity
+   (service-accounts/default/email) is then the runner's email.
 """
 
 from __future__ import annotations
@@ -35,21 +39,25 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import google.auth
+import task_identity
 import urllib3
 from google.auth import downscoped
 from google.auth.transport.urllib3 import Request
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+# No roles/owner anywhere: editor + iam.securityAdmin (project/resource setIamPolicy) cover
+# administration; iap.tunnelResourceAccessor covers SSH through IAP (editor lacks it).
 DEFAULT_ADMIN_ROLES = (
-    "inRole:roles/owner",
     "inRole:roles/editor",
+    "inRole:roles/iam.securityAdmin",
     "inRole:roles/storage.admin",
+    "inRole:roles/iap.tunnelResourceAccessor",
     "inRole:roles/viewer",
     "inRole:roles/aiplatform.user",
 )
 DEFAULT_AGENT_ROLES = (
-    "inRole:roles/owner",
-    "inRole:roles/storage.admin",
+    "inRole:roles/viewer",
+    "inRole:roles/serviceusage.serviceUsageConsumer",
 )
 DEFAULT_JUDGE_ROLES = (
     "inRole:roles/viewer",
@@ -100,7 +108,7 @@ def _ensure_metadata_ip_alias() -> None:
 
 
 class IdentityTokensDisabledError(Exception):
-    """Raised when the identity endpoint is requested while ALLOW_IDENTITY_TOKENS=false.
+    """Raised when the identity endpoint is requested while IDENTITY_ENDPOINT_ENABLED=false.
 
     Mapped to HTTP 404 (not 403): gcloud requests an ID token on every credential
     refresh (including `gcloud auth print-access-token`) and only tolerates 404 from
@@ -178,6 +186,7 @@ class MultiStageTokenBroker:
         judge_roles: tuple[str, ...],
         initial_mode: str = "auto",
         allow_identity_token: bool = False,
+        runner_setting: str = "",
     ) -> None:
         if not adc_json:
             raise ValueError("GOOGLE_ADC_JSON environment variable is required.")
@@ -200,14 +209,13 @@ class MultiStageTokenBroker:
         self._http = urllib3.PoolManager()
         self._request = Request(self._http)
 
-        cred_info = json.loads(adc_json)
-        if cred_info.get("type") == "authorized_user":
-            self._source_creds, _ = google.auth.load_credentials_from_dict(cred_info)
-        else:
-            self._source_creds, _ = google.auth.load_credentials_from_dict(
-                cred_info,
-                scopes=[CLOUD_PLATFORM_SCOPE],
+        # Root credentials for every stage: the host ADC, or the runner service account
+        # impersonated from it (GOOGLE_TASK_RUNNER_SA; "auto" creates and grants it first).
+        self._source_creds, cred_info, self._runner_email = (
+            task_identity.trial_credentials(
+                adc_json, project_id, runner_setting, bootstrap=True
             )
+        )
 
         self._admin_set = ScopedCredentialSet(
             self._source_creds, project_id, admin_roles, self._request
@@ -228,7 +236,9 @@ class MultiStageTokenBroker:
             self._judge_set.get_token_payload()
         else:
             self._source_creds.refresh(self._request)
-        self.principal_email = self._resolve_principal_email(cred_info)
+        self.principal_email = self._runner_email or self._resolve_principal_email(
+            cred_info
+        )
         self.numeric_project_id = self._resolve_numeric_project_id()
 
     @staticmethod
@@ -258,14 +268,16 @@ class MultiStageTokenBroker:
         return not self._agent_set.roles
 
     def get_identity_token(self, audience: str = "", client_ip: str = "") -> str:
-        """Return an OIDC ID token for gcloud auth print-identity-token when ALLOW_IDENTITY_TOKENS=true."""
+        """Return an OIDC ID token for gcloud auth print-identity-token when IDENTITY_ENDPOINT_ENABLED=true."""
         if not self._allow_identity_token:
             raise IdentityTokensDisabledError(
-                "Identity token endpoint is disabled (set ALLOW_IDENTITY_TOKENS=true to enable)."
+                "Identity token endpoint is disabled (set IDENTITY_ENDPOINT_ENABLED=true to enable)."
             )
         if self.is_current_stage_disabled(client_ip=client_ip):
             raise PermissionError("Metadata server is disabled for this stage.")
         with self._mode_lock:
+            if self._runner_email:
+                return task_identity.id_token(self._source_creds, audience)
             self._source_creds.refresh(self._request)
             id_token = getattr(self._source_creds, "id_token", None)
             if isinstance(id_token, str) and id_token:
@@ -646,8 +658,9 @@ def main() -> None:
     )
     initial_mode = os.environ.get("INITIAL_METADATA_MODE", "auto").strip() or "auto"
     allow_identity_token = (
-        os.environ.get("ALLOW_IDENTITY_TOKENS", "false").strip().lower() in TRUE_VALUES
-    )
+        os.environ.get("IDENTITY_ENDPOINT_ENABLED")
+        or os.environ.get("ALLOW_IDENTITY_TOKENS", "false")
+    ).strip().lower() in TRUE_VALUES
 
     broker = MultiStageTokenBroker(
         adc_json=adc_json,
@@ -658,6 +671,7 @@ def main() -> None:
         judge_roles=judge_roles,
         initial_mode=initial_mode,
         allow_identity_token=allow_identity_token,
+        runner_setting=os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
     )
     MetadataHandler.broker = broker
 

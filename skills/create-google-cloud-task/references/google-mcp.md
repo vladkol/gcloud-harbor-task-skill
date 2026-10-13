@@ -95,7 +95,7 @@ If only `--mcp-config` is given, the agent sees the server but the proxy returns
 
 3. **Custom MCP servers deployed on Cloud Run:**
    - Custom MCP servers running on authenticated Cloud Run services require an **OIDC identity token** (`Authorization: Bearer $(gcloud auth print-identity-token --audiences=https://<service-url>)`) and `roles/run.invoker`.
-   - Set `ALLOW_IDENTITY_TOKENS = "true"` in `[environment.env]` (and `[verifier.env]` if verified in Stage 3) so the metadata server enables `/computeMetadata/v1/instance/service-accounts/default/identity`.
+   - Set `IDENTITY_ENDPOINT_ENABLED = "true"` in `[environment.env]` (and `[verifier.env]` if verified in Stage 3) so the metadata server enables `/computeMetadata/v1/instance/service-accounts/default/identity`.
 
 ## Combining MCP servers with the `google-cloud-developer` plugin and skills
 

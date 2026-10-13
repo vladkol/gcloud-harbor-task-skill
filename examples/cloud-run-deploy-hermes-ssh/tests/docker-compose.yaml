@@ -1,0 +1,47 @@
+# Unchanging Separate Verifier Compose configuration for google-cloud-task-template.
+# Reuses ../environment/metadata and builds main from resources/Dockerfile.
+# Starts in `admin` mode for Stage 3.1 (deterministic verify), locks to `judge`
+# read-only roles for Stage 3.2 (Antigravity SDK Judge), and unlocks `admin` for cleanup.
+services:
+  metadata:
+    build:
+      context: ../environment/metadata
+    pull_policy: build
+    cap_add:
+      - NET_ADMIN
+    environment:
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
+      - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
+      - JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user}
+      - IDENTITY_ENDPOINT_ENABLED=${IDENTITY_ENDPOINT_ENABLED:-false}
+      - INITIAL_METADATA_MODE=admin
+    networks:
+      default:
+        aliases:
+          - metadata
+          - metadata.google.internal
+
+  main:
+    build:
+      context: ${CONTEXT_DIR}
+      dockerfile: resources/Dockerfile
+    pull_policy: build
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      metadata:
+        condition: service_started
+    volumes:
+      - ../instruction.md:/tests/instruction.md:ro
+    environment:
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
+      - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
+      - JUDGE_MODEL=${JUDGE_MODEL:-gemini-3.8-flash}
+      - JUDGE_THINKING_LEVEL=${JUDGE_THINKING_LEVEL:-low}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
+      - JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user}
+    command: ["sleep", "infinity"]

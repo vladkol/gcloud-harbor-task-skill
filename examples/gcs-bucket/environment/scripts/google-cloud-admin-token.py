@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 """Print an admin access token for the shutdown-cleanup container.
 
-Reads the host ADC from GOOGLE_ADC_JSON and, unless ADMIN_AVAILABLE_ROLES is empty,
-downscopes it to those roles on GOOGLE_CLOUD_PROJECT (same Credential Access Boundary
-as the metadata sidecar uses for Stage 1). Uses the google-auth copy bundled with the
-Cloud SDK (PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party).
+Reads the host ADC from GOOGLE_ADC_JSON, impersonates the runner service account if
+GOOGLE_TASK_RUNNER_SA is set (see task_identity.py; the metadata sidecar bootstraps it), and,
+unless ADMIN_AVAILABLE_ROLES is empty, downscopes it to those roles on GOOGLE_CLOUD_PROJECT
+(same Credential Access Boundary as the metadata sidecar uses for Stage 1). Uses the
+google-auth copy bundled with the Cloud SDK
+(PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task).
 """
 
-import json
 import os
 import sys
 
-import google.auth
+import task_identity
 from google.auth import downscoped
 from google.auth.transport.requests import Request
-
-CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
 def main() -> int:
@@ -25,8 +24,8 @@ def main() -> int:
         print("GOOGLE_ADC_JSON and GOOGLE_CLOUD_PROJECT are required", file=sys.stderr)
         return 1
 
-    source_creds, _ = google.auth.load_credentials_from_dict(
-        json.loads(adc_json), scopes=[CLOUD_PLATFORM_SCOPE]
+    source_creds, _, _ = task_identity.trial_credentials(
+        adc_json, project_id, os.environ.get("GOOGLE_TASK_RUNNER_SA", "")
     )
     roles = [
         r.strip()

@@ -29,7 +29,7 @@ skills_dir = "/etc/google-cloud-task/skills"
 
 [environment.env]
 AGENT_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer,inRole:roles/storage.admin"
-ALLOW_IDENTITY_TOKENS = "false"
+IDENTITY_ENDPOINT_ENABLED = "false"
 GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
 GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
 GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"

@@ -5,8 +5,9 @@ Each `<task>.patch` here is a unified diff that turns a copy of [`../template/`]
 | Patch | What it demonstrates |
 |---|---|
 | [`gcs-bucket.patch`](gcs-bucket.patch) | Simple task: `gcloud` provisioning with `ERR` rollback, `provision/cleanup.sh` for the shutdown safety net, workspace-file + bucket-state verification |
-| [`cloud-run-troubleshoot.patch`](cloud-run-troubleshoot.patch) | Complex task: Terraform provisioning, a Python app packaged into Artifact Registry, multiple layered obstacles, `ALLOW_IDENTITY_TOKENS`, a weighted rubric |
+| [`cloud-run-troubleshoot.patch`](cloud-run-troubleshoot.patch) | Complex task: Terraform provisioning, a Python app packaged into Artifact Registry, multiple layered obstacles, `IDENTITY_ENDPOINT_ENABLED`, a weighted rubric |
 | [`google-cloud-permissions-audit.patch`](google-cloud-permissions-audit.patch) | Sandbox-boundary task: Terraform provisioning, checks that the metadata lockdown and identity-token gating hold, custom rubric |
+| [`cloud-run-deploy-hermes-ssh.patch`](cloud-run-deploy-hermes-ssh.patch) | Open-ended build task: nothing pre-provisioned, agent creates all resources (suffix-keyed `cleanup.sh` sweep), extra roles in the boundary for SSH (IAP tunnel, OS Login), verifier SSHes into a Cloud Run instance and hands the transcript to the judge |
 
 Rules:
 - **Shared infrastructure never appears in a patch:** `environment/`, `tests/docker-compose.yaml`, `tests/resources/`. A task must not change it.

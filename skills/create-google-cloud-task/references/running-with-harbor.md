@@ -4,7 +4,7 @@
 
 - **Harbor:** [harbor-framework/harbor](https://github.com/harbor-framework/harbor). Install it with `uv tool install harbor`, or run `uv run harbor …` from a Harbor checkout. It must support `--mcp-config`, separate verifier environments (`[verifier] environment_mode = "separate"`), and service-scoped artifacts (`{ source, service }`).
 - **A local container runtime with Compose:** Docker Engine plus the Compose v2 plugin, or Podman 5 plus a compose provider (see below).
-- **Application Default Credentials:** `gcloud auth application-default login`. The identity needs owner or editor on the project for the default `ADMIN_AVAILABLE_ROLES`.
+- **Application Default Credentials:** `gcloud auth application-default login`. The identity needs `roles/editor` + `roles/iam.securityAdmin` (and `roles/iap.tunnelResourceAccessor` for SSH tasks) on the project for the default `ADMIN_AVAILABLE_ROLES`. No `roles/owner` is needed anywhere. With `GOOGLE_TASK_RUNNER_SA=auto` the ADC identity also needs to create service accounts and set IAM policies (editor + security admin cover both).
 - **A disposable Google Cloud project.** Tasks create and delete real resources there.
 
 ## Environment variables (exported in the shell that runs `harbor run`)
@@ -15,6 +15,7 @@
 | `GOOGLE_CLOUD_PROJECT` | yes | Target project; one per concurrent trial |
 | `GOOGLE_CLOUD_REGION` | yes | For example `us-central1` |
 | `GOOGLE_CLOUD_LOCATION` | no | Default `global` |
+| `GOOGLE_TASK_RUNNER_SA` | no | Trial identity. Empty (default): every token is minted from the host ADC. `auto`: the `metadata` sidecar creates (if missing) `harbor-task-runner@<project>.iam.gserviceaccount.com`, grants it `roles/editor`, `roles/iam.securityAdmin` and `roles/iap.tunnelResourceAccessor`, grants the ADC principal `roles/iam.serviceAccountTokenCreator` on it, and then mints **all** tokens (every stage, cleanup, MCP proxy) by impersonating it. They are still downscoped per stage. An email uses an existing service account without bootstrapping it. Use it when the ADC principal is outside the project's organization: OS Login (Cloud Run / Compute SSH) rejects such users without an org-level `roles/compute.osLoginExternalUser` grant. The first trial in a project waits for IAM propagation (about 1 to 2 minutes). The account is persistent: task cleanup never deletes it |
 | `GOOGLE_MCP_SERVERS` | no | Enables Google remote MCP servers; use it together with `--mcp-config` (see `google-mcp.md`) |
 | `GOOGLE_CLOUD_DEVELOPER_PLUGIN` | no | Enables the `google-cloud-developer` plugin (`true` for the official repo, or a custom GitHub tree URL / fork). Also provisions a restricted `DEVELOPERKNOWLEDGE_API_KEY` |
 | `HARBOR_MORE_INSTRUCTIONS` | no | Extra instructions passed to the agent via `$HARBOR_MORE_INSTRUCTIONS` and `/workspace/resources.txt` (e.g. `"Always use the retrieving-developer-knowledge skill."`) |
@@ -24,7 +25,7 @@
 | `PODMAN_COMPOSE_WARNING_LOGS=false` | with Podman's `docker` shim | Silences Podman's compose banner, which otherwise corrupts Harbor's stdout parsing |
 | Agent keys | other agents | As documented by Harbor and the `harbor-cli` skill |
 
-Keep secrets in the shell environment, **not** in `--ae` / `--ve`. Harbor redacts env values whose keys match `KEY|SECRET|TOKEN(?!S)|PASSWORD|CREDENTIAL|AUTH` throughout the trial directory, but values that never pass through Harbor never land in trial files in the first place.
+Keep secrets in the shell environment, **not** in `--ae` / `--ve`. Harbor redacts env values whose keys match `KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH` throughout the trial directory, but values that never pass through Harbor never land in trial files in the first place.
 
 The same rule applies to `AGY_ADC_AUTH`: **export it, never pass it with `--ae`.** Its name matches `AUTH`, so `--ae AGY_ADC_AUTH=true` makes Harbor replace every literal `true` in every text file of the trial (`result.json`, trajectories, …) with `[REDACTED]`. Exported, the harness still reads it (`--ae` first, then the host environment), and Harbor doesn't scrub it.
 
@@ -34,6 +35,9 @@ The same rule applies to `AGY_ADC_AUTH`: **export it, never pass it with `--ae`.
 export GOOGLE_ADC_JSON="$(cat ~/.config/gcloud/application_default_credentials.json)"
 export GOOGLE_CLOUD_PROJECT=my-sandbox-project
 export GOOGLE_CLOUD_REGION=my-region
+# Optional: run trials as a project-local service account (needed for SSH tasks when your
+# ADC user is outside the project's organization)
+export GOOGLE_TASK_RUNNER_SA=auto
 
 # Reference solution (expect reward 1.0)
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a oracle -y

@@ -33,7 +33,7 @@ skills_dir = "/etc/google-cloud-task/skills"
 # - When not using `roles/editor`, include `inRole:roles/serviceusage.serviceUsageConsumer` so `--billing-project` / `X-Goog-User-Project` calls work.
 AGENT_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer"
 # Set to "true" (in [environment.env] and [verifier.env]) only if the task requires `gcloud auth print-identity-token`.
-ALLOW_IDENTITY_TOKENS = "false"
+IDENTITY_ENDPOINT_ENABLED = "false"
 # Google remote MCP servers (off by default): export GOOGLE_MCP_SERVERS=google-developer-knowledge[,...] in the shell
 # running `harbor run` AND pass `--mcp-config <task>/environment/mcp/<name>.json` for each of them.
 GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"

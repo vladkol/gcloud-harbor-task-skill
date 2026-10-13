@@ -37,6 +37,9 @@ COPY scripts/setup-google-cloud-metadata-route.sh \
      scripts/google-cloud-admin-token.py \
      scripts/google-cloud-mcp-proxy.py \
      /usr/local/bin/
+# Shared trial-identity module (host ADC or impersonated runner service account; see
+# metadata/task_identity.py), imported by google-cloud-admin-token.py and google-cloud-mcp-proxy.py.
+COPY metadata/task_identity.py /usr/local/lib/google-cloud-task/task_identity.py
 # Static per-server Harbor --mcp-config files; read by google-mcp-proxy and the provision entrypoint.
 COPY mcp/ /etc/google-cloud-task/mcp/
 RUN chmod 0644 /etc/profile.d/google_cloud_task.sh \

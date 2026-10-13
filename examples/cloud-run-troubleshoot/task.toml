@@ -18,7 +18,7 @@ timeout_sec = 600.0
 environment_mode = "separate"
 
 [verifier.env]
-ALLOW_IDENTITY_TOKENS = "true"
+IDENTITY_ENDPOINT_ENABLED = "true"
 
 [agent]
 timeout_sec = 600.0
@@ -32,7 +32,7 @@ skills_dir = "/etc/google-cloud-task/skills"
 
 [environment.env]
 AGENT_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin"
-ALLOW_IDENTITY_TOKENS = "true"
+IDENTITY_ENDPOINT_ENABLED = "true"
 GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
 GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
 GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"

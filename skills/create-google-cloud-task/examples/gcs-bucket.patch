@@ -323,8 +323,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +printf '%s\n' "${TARGET_BUCKET}" > /workspace/bucket_name.txt
 +echo "Solution complete."
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-12 17:13:21
-+++ b/task.toml	2026-10-12 17:13:46
+--- a/task.toml	2026-10-12 22:47:00
++++ b/task.toml	2026-10-12 22:47:00
 @@ -9,16 +9,16 @@
  [metadata]
  author_name = "Harbor Team"
@@ -356,7 +356,7 @@ diff -ruN a/task.toml b/task.toml
 -AGENT_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer"
 -# Set to "true" (in [environment.env] and [verifier.env]) only if the task requires `gcloud auth print-identity-token`.
 +AGENT_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer,inRole:roles/storage.admin"
- ALLOW_IDENTITY_TOKENS = "false"
+ IDENTITY_ENDPOINT_ENABLED = "false"
 -# Google remote MCP servers (off by default): export GOOGLE_MCP_SERVERS=google-developer-knowledge[,...] in the shell
 -# running `harbor run` AND pass `--mcp-config <task>/environment/mcp/<name>.json` for each of them.
  GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
