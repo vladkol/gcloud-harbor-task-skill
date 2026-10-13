@@ -1,0 +1,72 @@
+# AGENTS.md: working in `gcloud-harbor-task-skill`
+
+Instructions for coding agents (and humans) changing this repository. Read the user-facing [`README.md`](README.md) first; the deep technical reference is [`skills/create-google-cloud-task/references/architecture.md`](skills/create-google-cloud-task/references/architecture.md).
+
+## What lives where
+
+| Path | Role | Edit? |
+|---|---|---|
+| `skills/create-google-cloud-task/template/` | Source of truth for **all shared infrastructure** and the task skeleton | yes, then sync |
+| `examples/<task>/` | Complete runnable tasks: template + task-specific files | task-specific files only |
+| `skills/create-google-cloud-task/examples/<task>.patch` | **Generated** unified diff that turns `template/` into `examples/<task>` (agent-facing; shared infrastructure excluded) | never by hand; run `scripts/make-example-patches.sh` |
+| `skills/create-google-cloud-task/SKILL.md`, `references/*.md` | Skill documentation | yes; keep them consistent with the code |
+
+Shared infrastructure, which must be byte-identical in the template and every example:
+- `environment/**`: `Dockerfile`, `docker-compose.yaml`, `metadata/`, `scripts/`, `mcp/`
+- `tests/docker-compose.yaml`
+- `tests/resources/**`: `test.sh`, `judge.py`, `Dockerfile`
+
+## Workflow for any change
+
+1. **Shared infrastructure:** edit `template/`, then `rsync -a --delete --exclude __pycache__ template/<path>/ examples/<task>/<path>/` for every example. Run `scripts/check-shared-infra.sh`.
+2. **A task:** edit `examples/<task>/`, then run `scripts/make-example-patches.sh`, and run `--check` before finishing. The check also confirms that each patch round-trips to the full task.
+3. **Docs:** update `SKILL.md` and the relevant `references/*.md` together with the code. If behavior changes, the docs must say so.
+4. **Lint:** `bash -n` every shell script you touched. Run `ruff check` / `ruff format` on Python (the `metadata/server.py`, `scripts/*.py` and `tests/resources/judge.py` scripts run under the Cloud SDK's bundled Python: **stdlib + the Cloud SDK's `third_party` libraries only**, such as `google-auth` and `requests`; its bundled `yaml` is broken under Python 3).
+5. **Validate end to end** (section "Testing").
+
+## Invariants: do not break these
+
+- **No unrestricted credential reaches `main`.** `GOOGLE_ADC_JSON` goes only to `metadata`, `google-mcp-proxy` and `cleanup`. Only trial-scoped API keys restricted to a single non-project API (such as `DEVELOPERKNOWLEDGE_API_KEY` restricted to `developerknowledge.googleapis.com`) may be provisioned into `agent_env.sh`, and they must be recorded in `/handoff/api_keys.txt` and deleted in Stage 3.3 and `cleanup`. No secrets in `--ae`.
+- **Downscoping everywhere.** The agent's power is exactly `AGENT_AVAILABLE_ROLES` (plus the predict-only role when `AGENT_GEMINI_PLATFORM_INFERENCE` is on). Admin tokens exist only before `.provision_done`, only for the provision container's IP, and are wiped from memory afterwards.
+- **The identity endpoint returns 404 (not 403) when disabled.** gcloud fetches an ID token on every credential refresh and crashes on 403.
+- **Never put boolean or config values under env names matching `KEY|SECRET|TOKEN(?!S)|PASSWORD|CREDENTIAL|AUTH`.** Harbor redacts those values throughout trial files. That is why it's `ALLOW_IDENTITY_TOKENS` (plural).
+- **`[environment.env]` beats the shell.** Switchable values must be written `KEY = "${KEY:-default}"`.
+- **`AGY_ADC_AUTH` is exported, never passed with `--ae`.** Its name matches `AUTH`, so `--ae` would make Harbor redact every literal `true` in the trial files. `task.toml` can't set it either: `[environment.env]` reaches Compose, not the harness.
+- **Agent model inference is one switch.** `AGENT_GEMINI_PLATFORM_INFERENCE` (Compose default: the host's `AGY_ADC_AUTH`) makes `metadata` append the predict-only role and makes `provision` enable `aiplatform.googleapis.com`. Don't add inference roles to tasks' `AGENT_AVAILABLE_ROLES`, and keep the template's `task.toml` default empty so the fallback works.
+- **In `main`, `metadata.google.internal` resolves to `169.254.169.254`, and `GCE_METADATA_HOST` is set.** Go clients (Antigravity CLI) detect the metadata server through both; without them, ADC detection is a race.
+- **Cleanup must stay idempotent,** and the `cleanup` service must only act when `/lifecycle/main_stopped` is absent. Harbor stops the whole agent environment **before** the separate verifier runs; unconditional cleanup there would delete resources before verification.
+- **Logs must not contain secrets.** `/handoff/provision.log` is a collected artifact. Redirect anything that may echo credentials away from it.
+- **Naming:** say "Google Cloud" (`google-cloud`, `google_cloud`), never "GCP". `instruction.md` never mentions the metadata server or credential plumbing.
+
+## Google remote MCP & Plugins
+
+- **`environment/mcp/<name>.json` serves two readers.**
+  - **Harbor** reads `type`/`url`; the `url` is the proxied address `http://google-mcp-proxy:9099/<host>/<path>`. Harbor drops every other field (`load_mcp_servers` keeps only `name`, `type`/`transport`, `url`, `command`, `args`).
+  - The **proxy** and the **provision entrypoint** read the extra fields (`httpUrl`, `credentials`, `api_key_env`, `required_apis`, `required_roles`) from the copy baked into the image at `/etc/google-cloud-task/mcp/`.
+- **Invariants for those files:**
+  - The file name, the `mcpServers` key, and the `GOOGLE_MCP_SERVERS` entry are the same `<name>`.
+  - `url == "http://google-mcp-proxy:9099/" + httpUrl.removeprefix("https://")`; the proxy ignores a server that breaks this.
+  - `httpUrl` must be `https://*.googleapis.com/...`.
+  - `credentials` defaults to `agent` (uses the agent's downscoped access token; requires `roles/mcp.toolUser` and `roles/serviceusage.serviceUsageConsumer` in `AGENT_AVAILABLE_ROLES`). Use `api_key` with `api_key_env` for public servers that reject downscoped tokens (such as `google-developer-knowledge` with `DEVELOPERKNOWLEDGE_API_KEY`), which makes Stage 1 provision a trial-scoped API key restricted to `required_apis`.
+- **Both switches are needed for MCP:** `--mcp-config` for the agent, and `GOOGLE_MCP_SERVERS` for provisioning (API enablement + restricted API key creation) and the proxy allow-list. Don't "simplify" either away. Harbor never tells the containers about `--mcp-config`, and the agent can read the MCP files from its image.
+- **Skills and plugins:** `skills_dir = "/etc/google-cloud-task/skills"` in `task.toml` lets tasks load skills/plugins from `provision/skills/`, `provision/plugins/`, `GOOGLE_CLOUD_DEVELOPER_PLUGIN` (`true` or a custom GitHub tree URL), or Harbor's `--skill` CLI flag.
+- **Agent-specific MCP config must never be written in `main`.** Harbor renders it for every agent.
+- **The proxy** strips client `Authorization` / `X-Goog-User-Project` / `X-Goog-Api-Key`, injects its own, refuses anything not allow-listed (403), and streams responses with chunked encoding.
+
+## Testing
+
+- **Use a disposable project** for every validation. Export `GOOGLE_ADC_JSON`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION`, and `PODMAN_COMPOSE_WARNING_LOGS=false` when using Podman's shim.
+- **Oracle runs** of all three examples: `uv run harbor run -p examples/<task> -e docker -a oracle -y --force-build`. Expect `reward = 1.0`.
+- **Agent run** (Antigravity CLI over ADC): `export AGY_ADC_AUTH=true`, then `uv run harbor run -p examples/<task> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y`. Check that `/handoff/provision.log` says `aiplatform.googleapis.com` was enabled, `agent/trajectory.json` has model steps (no `PERMISSION_DENIED`), and `grep -rl '\[REDACTED\]' jobs/<job>` doesn't hit JSON booleans.
+- **After each run,** confirm nothing is left: `gcloud run services list`, `gcloud artifacts repositories list`, `gcloud iam service-accounts list`, `gcloud secrets list`, `gcloud storage buckets list`, filtered by the task's resource prefixes.
+- **Shutdown safety net:** force a failure after provisioning (for example, leave `PODMAN_COMPOSE_WARNING_LOGS` unset so the agent install fails). Then confirm the `cleanup` service deleted everything.
+- **MCP:**
+  - Run a task with `GOOGLE_MCP_SERVERS` plus `--mcp-config`.
+  - Check `agent/trajectory.json` for successful `mcp__google_developer_knowledge__*` calls.
+  - Check that `grep -rl 'ya29\.' jobs/<job>` finds nothing.
+- **Concurrency:** use one project per concurrent trial, and start each `harbor run` as its own process. Never background several of them inside one shell that then exits; that kills the trials and leaves resources behind.
+- **Recovering leftovers:** stop the containers so `cleanup` runs. Otherwise, use the `metadata` container's `/handoff/tfstate`, or `terraform import` + `destroy`. Imported Cloud Run services carry `deletion_protection = true`; delete those with `gcloud`.
+
+## Git
+
+Don't run destructive git commands (commit, reset, checkout, push, rebase). Leave version control to the maintainer.

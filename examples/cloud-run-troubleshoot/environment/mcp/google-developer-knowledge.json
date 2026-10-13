@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "google-developer-knowledge": {
+      "type": "http",
+      "url": "http://google-mcp-proxy:9099/developerknowledge.googleapis.com/mcp",
+      "display_name": "Developer Knowledge",
+      "httpUrl": "https://developerknowledge.googleapis.com/mcp",
+      "authProviderType": "api_key",
+      "credentials": "api_key",
+      "required_apis": [
+        "apikeys.googleapis.com",
+        "developerknowledge.googleapis.com"
+      ],
+      "required_roles": [],
+      "api_key_env": "DEVELOPERKNOWLEDGE_API_KEY"
+    }
+  }
+}

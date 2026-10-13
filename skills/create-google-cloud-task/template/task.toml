@@ -1,0 +1,57 @@
+version = "1.0"
+
+artifacts = [
+    "/logs/agent",
+    "/workspace",
+    { source = "/handoff", service = "metadata", exclude = [".provision_done", ".provision_rc", ".provision_ip"] },
+]
+
+[metadata]
+author_name = "Harbor Team"
+author_email = "team@harborframework.com"
+difficulty = "medium"
+category = "cloud-infrastructure"
+tags = ["google-cloud", "llm-judge"]
+
+[verifier]
+timeout_sec = 600.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+skills_dir = "/etc/google-cloud-task/skills"
+
+[environment.env]
+# Comma-separated Cloud STS Credential Access Boundary roles granted to the agent in Stage 2.
+# - For troubleshooting tasks, use "inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin".
+# - When not using `roles/editor`, include `inRole:roles/serviceusage.serviceUsageConsumer` so `--billing-project` / `X-Goog-User-Project` calls work.
+AGENT_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer"
+# Set to "true" (in [environment.env] and [verifier.env]) only if the task requires `gcloud auth print-identity-token`.
+ALLOW_IDENTITY_TOKENS = "false"
+# Google remote MCP servers (off by default): export GOOGLE_MCP_SERVERS=google-developer-knowledge[,...] in the shell
+# running `harbor run` AND pass `--mcp-config <task>/environment/mcp/<name>.json` for each of them.
+GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
+# Optional Google Cloud Developer plugin / skills (off by default): set to "true" for the official
+# `google-cloud-developer` plugin, to a GitHub tree URL / fork, or to "local" with GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH.
+GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
+GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+# Optional extra instructions appended to the agent's environment and /workspace/resources.txt.
+HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
+# Model inference with the agent's own token (adds the predict-only role and enables aiplatform.googleapis.com).
+# Empty = follow the host's AGY_ADC_AUTH (Antigravity CLI ADC mode). Keep the empty default: a literal
+# "false" here would block that fallback. Hard-code "true" only if the task itself needs Gemini.
+AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
+
+[environment.healthcheck]
+command = "test -f /tmp/.google_cloud_task_ready"
+start_period_sec = 45.0
+start_interval_sec = 1.0
+interval_sec = 2.0
+timeout_sec = 10.0
+retries = 20
