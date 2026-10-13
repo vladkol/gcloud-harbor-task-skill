@@ -74,7 +74,8 @@ run_cleanup() {
     while IFS= read -r key_name; do
       [ -n "${key_name}" ] || continue
       log "Deleting restricted API key ${key_name}..."
-      gcloud services api-keys delete "${key_name}" --project="${GOOGLE_CLOUD_PROJECT:-}" --quiet >/dev/null 2>&1 || true
+      gcloud alpha services api-keys delete "${key_name}" --no-check-existing-usage --project="${GOOGLE_CLOUD_PROJECT:-}" --quiet >/dev/null 2>&1 ||
+        gcloud services api-keys delete "${key_name}" --project="${GOOGLE_CLOUD_PROJECT:-}" --quiet >/dev/null 2>&1 || true
     done </handoff/api_keys.txt
   fi
 

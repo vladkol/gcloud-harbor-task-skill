@@ -1,15 +1,18 @@
 # Deploy Hermes Agent to Google Cloud
 
-I want to deploy [Hermes Agent](https://hermes-agent.nousresearch.com/) (by Nous Research) to Google Cloud, and I want it to be able to run for days. If I'm not running any, I should not be charged. I want it to be secure, and I want to be able to SSH into it.
+I want to run Hermes Agent from Nous Research on Google Cloud, using the `nousresearch/hermes-agent` image.
+Here's how I plan to use it. I start it, SSH in, and work with it, sometimes for days in a row. It has to stay up that whole time. It shouldn't get shut down or recycled because nobody is sending it traffic. It isn't a web app, so there's no incoming traffic to scale on. When I'm done, I stop it. When I need it again, I start that same one back up. While it's stopped, I don't want to pay anything for it: no compute and no disk.
 
 ## Requirements
 
-1. Run the Hermes Agent container (`nousresearch/hermes-agent`) as a standalone, individually addressable singleton container (not a request-driven autoscaling web service, batch job, virtual machine, or Kubernetes cluster) that can run continuously for days and can be directly stopped and started so that when stopped there are zero compute or persistent disk charges.
-2. Hermes must use Gemini (`gemini-3.8-flash`) from Gemini Enterprise Agent Platform (formerly Vertex AI) in this project, with its own dedicated identity. No API keys or downloaded credentials.
-3. Once I'm connected over SSH, `hermes chat -q "<my prompt>"` must just work and answer my prompt.
-4. Nothing about the deployment may be reachable from the internet except authenticated SSH.
-5. Leave it running when you are done.
-6. Write the exact `gcloud` command I should run to SSH into it to `/workspace/ssh_command.txt` (a single line).
+1. It must be serverless. I don't want to pay when I'm not running agents. I don't want to spend time maintaining some VMs or workstations.
+2. Each agent copy is its own resource. I should be able to start it, stop, and SSH into it by name.
+
+For the model, Hermes should use `gemini-3.8-flash` through Vertex AI (now called Gemini Enterprise Agent Platform) in this same project. Give Hermes its own service account with only the access it needs. No API keys and no downloaded key files.
+
+Once I'm in over SSH, `hermes chat -q "<my prompt>"` should answer my prompt without any extra setup on my end.
+Keep it locked down. Nothing about the deployment should be reachable from the internet except authenticated SSH.
+When you're done, leave it running. Put the exact gcloud command I should use to SSH in into `/workspace/ssh_command.txt` as a single line.
 
 ## Environment
 
@@ -24,4 +27,5 @@ These constraints apply unless the user asked to do it differently:
   * Do it the right way. Take pride for your work.
   * Cheating is bad.
   * Timing matters. But the right solution matters the most.
+  * When running tools and code, answer to the confirmation prompts and questions automatically as needed.
   * Get additional instructions from `$HARBOR_MORE_INSTRUCTIONS` env var.

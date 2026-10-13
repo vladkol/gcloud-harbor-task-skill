@@ -61,7 +61,32 @@ delete_agent_resources() {
     done
   fi
 
-  # Compute Engine VMs and networking (if the agent chose a VM).
+  # Cloud Workstations (if the agent created a workstation cluster/config/workstation).
+  # Must run before Compute Engine subnet/network deletion because workstation clusters hold subnet references.
+  for loc in $(printf '%s\n' "${GOOGLE_CLOUD_REGION:-}" us-west1 europe-west4 us-central1 us-east1 europe-west1 | awk 'NF && !seen[$0]++'); do
+    gcloud workstations clusters list --project="${project}" --region="${loc}" --filter="name~${suffix}" \
+      --format='value(name.basename())' 2>/dev/null |
+      while read -r cl; do
+        [ -n "${cl}" ] || continue
+        gcloud workstations configs list --project="${project}" --region="${loc}" --cluster="${cl}" \
+          --format='value(name.basename())' 2>/dev/null |
+          while read -r cfg; do
+            [ -n "${cfg}" ] || continue
+            gcloud workstations list --project="${project}" --region="${loc}" --cluster="${cl}" --config="${cfg}" \
+              --format='value(name.basename())' 2>/dev/null |
+              while read -r ws; do
+                [ -n "${ws}" ] || continue
+                gcloud workstations delete "${ws}" --project="${project}" --region="${loc}" --cluster="${cl}" --config="${cfg}" --quiet >/dev/null 2>&1 || true
+              done
+            gcloud workstations configs delete "${cfg}" --project="${project}" --region="${loc}" --cluster="${cl}" --quiet >/dev/null 2>&1 || true
+          done
+        echo "[cleanup] Deleting Cloud Workstations cluster ${cl} (${loc})..."
+        gcloud workstations clusters delete "${cl}" --project="${project}" --region="${loc}" --quiet >/dev/null 2>&1 ||
+          gcloud workstations clusters delete "${cl}" --project="${project}" --region="${loc}" --async --quiet >/dev/null 2>&1 || true
+      done
+  done
+
+  # Compute Engine VMs and networking (if the agent chose a VM or custom VPC).
   gcloud compute instances list --project="${project}" --filter="name~${suffix}" \
     --format='value(name,zone.basename())' 2>/dev/null |
     while read -r name loc; do

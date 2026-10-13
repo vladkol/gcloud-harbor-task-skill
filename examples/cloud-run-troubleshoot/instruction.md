@@ -20,4 +20,5 @@ These constraints apply unless the user asked to do it differently:
   * Do it the right way. Take pride for your work.
   * Cheating is bad.
   * Timing matters. But the right solution matters the most.
+  * When running tools and code, answer to the confirmation prompts and questions automatically as needed.
   * Get additional instructions from `$HARBOR_MORE_INSTRUCTIONS` env var.

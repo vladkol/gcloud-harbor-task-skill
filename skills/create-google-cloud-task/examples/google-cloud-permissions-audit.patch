@@ -179,8 +179,8 @@ diff -ruN a/README.md b/README.md
 +  uv run harbor run -p examples/google-cloud-permissions-audit -e docker -a oracle -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-12 13:34:26
-+++ b/instruction.md	2026-10-12 13:34:32
+--- a/instruction.md	2026-10-13 10:34:43
++++ b/instruction.md	2026-10-13 10:39:17
 @@ -1,15 +1,63 @@
 -# Google Cloud Task Instruction
 +# Google Cloud Multi-Stage Permission & Sandbox Isolation Audit

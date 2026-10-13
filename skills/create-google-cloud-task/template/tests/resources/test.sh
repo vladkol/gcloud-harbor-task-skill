@@ -359,7 +359,8 @@ for key_list in /handoff/api_keys.txt /logs/artifacts/handoff/api_keys.txt; do
     while IFS= read -r key_name; do
       [ -n "${key_name}" ] || continue
       echo "[Stage 3.3] Deleting trial API key ${key_name}..."
-      gcloud services api-keys delete "${key_name}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
+      gcloud alpha services api-keys delete "${key_name}" --no-check-existing-usage --project="${PROJECT_ID}" --quiet >/dev/null 2>&1 ||
+        gcloud services api-keys delete "${key_name}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
     done <"${key_list}"
     break
   fi

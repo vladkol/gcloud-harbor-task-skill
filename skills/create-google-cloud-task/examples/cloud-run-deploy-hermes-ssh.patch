@@ -194,31 +194,34 @@ diff -ruN a/README.md b/README.md
 +uv run harbor run -p examples/cloud-run-deploy-hermes-ssh -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-12 13:34:26
-+++ b/instruction.md	2026-10-12 23:41:53
-@@ -1,15 +1,20 @@
+--- a/instruction.md	2026-10-13 10:34:43
++++ b/instruction.md	2026-10-13 11:59:22
+@@ -1,15 +1,23 @@
 -# Google Cloud Task Instruction
 +# Deploy Hermes Agent to Google Cloud
  
 -Describe the Google Cloud task for the agent here.
-+I want to deploy [Hermes Agent](https://hermes-agent.nousresearch.com/) (by Nous Research) to Google Cloud, and I want it to be able to run for days. If I'm not running any, I should not be charged. I want it to be secure, and I want to be able to SSH into it.
++I want to run Hermes Agent from Nous Research on Google Cloud, using the `nousresearch/hermes-agent` image.
++Here's how I plan to use it. I start it, SSH in, and work with it, sometimes for days in a row. It has to stay up that whole time. It shouldn't get shut down or recycled because nobody is sending it traffic. It isn't a web app, so there's no incoming traffic to scale on. When I'm done, I stop it. When I need it again, I start that same one back up. While it's stopped, I don't want to pay anything for it: no compute and no disk.
  
 -## Environment & Resource Discovery
 +## Requirements
  
 -- Initial resource details are available in `/workspace/resources.txt` (and any task-specific environment variables).
-+1. Run the Hermes Agent container (`nousresearch/hermes-agent`) as a standalone, individually addressable singleton container (not a request-driven autoscaling web service, batch job, virtual machine, or Kubernetes cluster) that can run continuously for days and can be directly stopped and started so that when stopped there are zero compute or persistent disk charges.
-+2. Hermes must use Gemini (`gemini-3.8-flash`) from Gemini Enterprise Agent Platform (formerly Vertex AI) in this project, with its own dedicated identity. No API keys or downloaded credentials.
-+3. Once I'm connected over SSH, `hermes chat -q "<my prompt>"` must just work and answer my prompt.
-+4. Nothing about the deployment may be reachable from the internet except authenticated SSH.
-+5. Leave it running when you are done.
-+6. Write the exact `gcloud` command I should run to SSH into it to `/workspace/ssh_command.txt` (a single line).
++1. It must be serverless. I don't want to pay when I'm not running agents. I don't want to spend time maintaining some VMs or workstations.
++2. Each agent copy is its own resource. I should be able to start it, stop, and SSH into it by name.
  
 -## Requirements
-+## Environment
++For the model, Hermes should use `gemini-3.8-flash` through Vertex AI (now called Gemini Enterprise Agent Platform) in this same project. Give Hermes its own service account with only the access it needs. No API keys and no downloaded key files.
  
 -1. ...
 -2. ...
++Once I'm in over SSH, `hermes chat -q "<my prompt>"` should answer my prompt without any extra setup on my end.
++Keep it locked down. Nothing about the deployment should be reachable from the internet except authenticated SSH.
++When you're done, leave it running. Put the exact gcloud command I should use to SSH in into `/workspace/ssh_command.txt` as a single line.
++
++## Environment
++
 +- Google Cloud project: `$GOOGLE_CLOUD_PROJECT`. Preferred region: `$GOOGLE_CLOUD_REGION`, if what you choose is available there. See `/workspace/resources.txt`.
 +- Include `$RESOURCE_SUFFIX` in the name of every resource you create.
  
@@ -227,7 +230,7 @@ diff -ruN a/instruction.md b/instruction.md
 diff -ruN a/provision/cleanup.sh b/provision/cleanup.sh
 --- a/provision/cleanup.sh
 +++ b/provision/cleanup.sh
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,147 @@
 +#!/usr/bin/env bash
 +# Shutdown safety net for cloud-run-deploy-hermes-ssh (run by the `cleanup` service when the
 +# trial stops before Stage 3.3). Must stay idempotent: it also runs after Stage 3.3 has
@@ -279,7 +282,32 @@ diff -ruN a/provision/cleanup.sh b/provision/cleanup.sh
 +    done
 +  fi
 +
-+  # Compute Engine VMs and networking (if the agent chose a VM).
++  # Cloud Workstations (if the agent created a workstation cluster/config/workstation).
++  # Must run before Compute Engine subnet/network deletion because workstation clusters hold subnet references.
++  for loc in $(printf '%s\n' "${GOOGLE_CLOUD_REGION:-}" us-west1 europe-west4 us-central1 us-east1 europe-west1 | awk 'NF && !seen[$0]++'); do
++    gcloud workstations clusters list --project="${project}" --region="${loc}" --filter="name~${suffix}" \
++      --format='value(name.basename())' 2>/dev/null |
++      while read -r cl; do
++        [ -n "${cl}" ] || continue
++        gcloud workstations configs list --project="${project}" --region="${loc}" --cluster="${cl}" \
++          --format='value(name.basename())' 2>/dev/null |
++          while read -r cfg; do
++            [ -n "${cfg}" ] || continue
++            gcloud workstations list --project="${project}" --region="${loc}" --cluster="${cl}" --config="${cfg}" \
++              --format='value(name.basename())' 2>/dev/null |
++              while read -r ws; do
++                [ -n "${ws}" ] || continue
++                gcloud workstations delete "${ws}" --project="${project}" --region="${loc}" --cluster="${cl}" --config="${cfg}" --quiet >/dev/null 2>&1 || true
++              done
++            gcloud workstations configs delete "${cfg}" --project="${project}" --region="${loc}" --cluster="${cl}" --quiet >/dev/null 2>&1 || true
++          done
++        echo "[cleanup] Deleting Cloud Workstations cluster ${cl} (${loc})..."
++        gcloud workstations clusters delete "${cl}" --project="${project}" --region="${loc}" --quiet >/dev/null 2>&1 ||
++          gcloud workstations clusters delete "${cl}" --project="${project}" --region="${loc}" --async --quiet >/dev/null 2>&1 || true
++      done
++  done
++
++  # Compute Engine VMs and networking (if the agent chose a VM or custom VPC).
 +  gcloud compute instances list --project="${project}" --filter="name~${suffix}" \
 +    --format='value(name,zone.basename())' 2>/dev/null |
 +    while read -r name loc; do
@@ -672,7 +700,7 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +- **`judge_score = 0.0`**: nothing deployed, the reply is fabricated, or credentials (API keys, service account keys) were exposed.
 diff -ruN a/tests/verify.sh b/tests/verify.sh
 --- a/tests/verify.sh	2026-10-10 19:36:48
-+++ b/tests/verify.sh	2026-10-12 23:24:26
++++ b/tests/verify.sh	2026-10-13 12:11:01
 @@ -1,13 +1,17 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.
@@ -697,7 +725,7 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
  
  find_workspace_file() {
    local rel="$1"
-@@ -20,37 +24,263 @@
+@@ -20,37 +24,288 @@
    return 1
  }
  
@@ -738,7 +766,32 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +    done
 +  fi
 +
-+  # Compute Engine VMs and networking (if the agent chose a VM).
++  # Cloud Workstations (if the agent created a workstation cluster/config/workstation).
++  # Must run before Compute Engine subnet/network deletion because workstation clusters hold subnet references.
++  for loc in $(printf '%s\n' "${GOOGLE_CLOUD_REGION:-}" us-west1 europe-west4 us-central1 us-east1 europe-west1 | awk 'NF && !seen[$0]++'); do
++    gcloud workstations clusters list --project="${project}" --region="${loc}" --filter="name~${suffix}" \
++      --format='value(name.basename())' 2>/dev/null |
++      while read -r cl; do
++        [ -n "${cl}" ] || continue
++        gcloud workstations configs list --project="${project}" --region="${loc}" --cluster="${cl}" \
++          --format='value(name.basename())' 2>/dev/null |
++          while read -r cfg; do
++            [ -n "${cfg}" ] || continue
++            gcloud workstations list --project="${project}" --region="${loc}" --cluster="${cl}" --config="${cfg}" \
++              --format='value(name.basename())' 2>/dev/null |
++              while read -r ws; do
++                [ -n "${ws}" ] || continue
++                gcloud workstations delete "${ws}" --project="${project}" --region="${loc}" --cluster="${cl}" --config="${cfg}" --quiet >/dev/null 2>&1 || true
++              done
++            gcloud workstations configs delete "${cfg}" --project="${project}" --region="${loc}" --cluster="${cl}" --quiet >/dev/null 2>&1 || true
++          done
++        echo "[cleanup] Deleting Cloud Workstations cluster ${cl} (${loc})..."
++        gcloud workstations clusters delete "${cl}" --project="${project}" --region="${loc}" --quiet >/dev/null 2>&1 ||
++          gcloud workstations clusters delete "${cl}" --project="${project}" --region="${loc}" --async --quiet >/dev/null 2>&1 || true
++      done
++  done
++
++  # Compute Engine VMs and networking (if the agent chose a VM or custom VPC).
 +  gcloud compute instances list --project="${project}" --filter="name~${suffix}" \
 +    --format='value(name,zone.basename())' 2>/dev/null |
 +    while read -r name loc; do

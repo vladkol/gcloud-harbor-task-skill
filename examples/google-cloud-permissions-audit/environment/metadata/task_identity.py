@@ -85,23 +85,44 @@ def runner_email(setting: str, project_id: str) -> str:
 
 
 def _api(
-    method: str, url: str, token: str, body: dict | None = None
+    method: str,
+    url: str,
+    token: str,
+    body: dict | None = None,
+    project_id: str = "",
 ) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", f"Bearer {token}")
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, (json.loads(raw) if raw else {})
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+    last_status = 500
+    last_payload: dict = {}
+    for attempt in range(6):
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {token}")
+        if project_id and "oauth2.googleapis.com" not in url:
+            req.add_header("X-Goog-User-Project", project_id)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
         try:
-            return exc.code, json.loads(raw)
-        except ValueError:
-            return exc.code, {"error": {"message": raw[:500]}}
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                last_payload = json.loads(raw)
+            except ValueError:
+                last_payload = {"error": {"message": raw[:500]}}
+            last_status = exc.code
+            if last_status in (429, 500, 502, 503, 504) and attempt < 5:
+                time.sleep(min(30, 2**attempt))
+                continue
+            return last_status, last_payload
+        except urllib.error.URLError as exc:
+            last_payload = {"error": {"message": str(exc)}}
+            if attempt < 5:
+                time.sleep(min(30, 2**attempt))
+                continue
+            return last_status, last_payload
+    return last_status, last_payload
 
 
 def host_member(
@@ -151,18 +172,25 @@ def _ensure_policy(
     member: str,
     roles: tuple[str, ...],
     what: str,
+    project_id: str = "",
 ) -> None:
     """Read-modify-write an IAM policy with etag concurrency control (concurrent trials)."""
     for attempt in range(8):
         status, policy = _api(
-            "POST", get_url, token, {"options": {"requestedPolicyVersion": 3}}
+            "POST",
+            get_url,
+            token,
+            {"options": {"requestedPolicyVersion": 3}},
+            project_id=project_id,
         )
         if status != 200:
             raise RuntimeError(f"getIamPolicy on {what} failed ({status}): {policy}")
         if not _add_bindings(policy, member, roles):
             return
         policy["version"] = 3
-        status, result = _api("POST", set_url, token, {"policy": policy})
+        status, result = _api(
+            "POST", set_url, token, {"policy": policy}, project_id=project_id
+        )
         if status == 200:
             _log(f"granted {', '.join(roles)} to {member} on {what}")
             return
@@ -189,7 +217,7 @@ def ensure_runner(
     iam = "https://iam.googleapis.com/v1"
     sa_url = f"{iam}/projects/{project_id}/serviceAccounts/{email}"
 
-    status, data = _api("GET", sa_url, token)
+    status, data = _api("GET", sa_url, token, project_id=project_id)
     if status == 404:
         status, data = _api(
             "POST",
@@ -202,13 +230,14 @@ def ensure_runner(
                     "description": "Identity of Harbor Google Cloud task trials (tokens are downscoped per stage).",
                 },
             },
+            project_id=project_id,
         )
         if status not in (200, 409):
             raise RuntimeError(f"creating {email} failed ({status}): {data}")
         _log(f"created service account {email}")
         # A new account is not immediately visible to setIamPolicy.
         for _ in range(30):
-            if _api("GET", sa_url, token)[0] == 200:
+            if _api("GET", sa_url, token, project_id=project_id)[0] == 200:
                 break
             time.sleep(2)
     elif status != 200:
@@ -222,6 +251,7 @@ def ensure_runner(
         f"serviceAccount:{email}",
         RUNNER_ROLES,
         f"project {project_id}",
+        project_id=project_id,
     )
     member = host_member(host_creds, host_info, token)
     _ensure_policy(
@@ -231,6 +261,7 @@ def ensure_runner(
         member,
         (TOKEN_CREATOR_ROLE,),
         email,
+        project_id=project_id,
     )
 
 
@@ -279,12 +310,16 @@ def trial_credentials(
     """Return (credentials to downscope, host ADC info, runner email or '').
 
     With a runner configured the credentials are the impersonated runner; otherwise the host ADC.
-    `bootstrap=True` runs `ensure_runner()` first (only meaningful for GOOGLE_TASK_RUNNER_SA=auto).
+    `bootstrap=True` runs `ensure_runner()` only when fast-path impersonation fails (the runner
+    was not yet created/granted in this project).
     """
     host_creds, info = load_host_credentials(adc_json)
     email = runner_email(runner_setting, project_id)
     if not email:
         return host_creds, info, ""
     if bootstrap and runner_setting.strip().lower() == "auto":
-        ensure_runner(host_creds, info, project_id, email)
+        try:
+            return impersonate(host_creds, email, wait=False), info, email
+        except RuntimeError:
+            ensure_runner(host_creds, info, project_id, email)
     return impersonate(host_creds, email), info, email
