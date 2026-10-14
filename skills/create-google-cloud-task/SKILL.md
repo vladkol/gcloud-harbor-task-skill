@@ -117,7 +117,7 @@ This is the prompt the agent receives. Help the user write it clearly:
 - **State the goal concretely** — what file to create, what behavior to produce
 - **Specify expected outputs** — paths, formats, content
 - **Include constraints** — language, tools, approach
-- **Don't leak the tests** — describe what "done" looks like, not how you'll check it
+- **Don't leak the tests or provision steps** — describe what "done" looks like, not how you'll check it
 
 Example:
 ```markdown
