@@ -1,0 +1,126 @@
+# Unchanging multi-container Google Cloud Task Template Compose configuration.
+# - `metadata`: GCE Metadata Server emulator at 169.254.169.254, metadata.google.internal, and metadata.
+# - `provision`: Separate Stage 1 pre-provisioning container with admin project roles (Terraform + optional provision.sh).
+# - `main`: Stage 2 agent container with downscoped AGENT_AVAILABLE_ROLES and isolated /agent_handoff.
+# - `google-mcp-proxy`: Auth proxy for Google remote MCP servers enabled via GOOGLE_MCP_SERVERS
+#   (agents get proxied URLs via `harbor run --mcp-config`; credentials never reach `main`).
+# - `cleanup`: Idle until the environment stops; deletes Stage 1 resources only if the trial is
+#   stopping before verification (marker in `lifecycle` volume absent). Holds its own admin credentials.
+services:
+  metadata:
+    build:
+      context: ./metadata
+    pull_policy: build
+    cap_add:
+      - NET_ADMIN
+    environment:
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
+      - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
+      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
+      # Model inference for the agent's own token (Gemini Enterprise Agent Platform / Vertex AI).
+      # Defaults to the host's AGY_ADC_AUTH (Antigravity CLI ADC mode); set it to override.
+      - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${AGY_ADC_AUTH:-false}}
+      - IDENTITY_ENDPOINT_ENABLED=${IDENTITY_ENDPOINT_ENABLED:-false}
+      - INITIAL_METADATA_MODE=auto
+    volumes:
+      - task-handoff:/handoff
+    networks:
+      default:
+        aliases:
+          - metadata
+          - metadata.google.internal
+
+  provision:
+    build:
+      context: ${CONTEXT_DIR}
+    pull_policy: build
+    cap_add:
+      - NET_ADMIN
+    environment:
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GCLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
+      - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
+      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
+      - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${AGY_ADC_AUTH:-false}}
+      - EXPECT_AGENT_METADATA_DISABLED=${EXPECT_AGENT_METADATA_DISABLED:-false}
+      - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
+      - GOOGLE_CLOUD_DEVELOPER_PLUGIN=${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}
+      - HARBOR_MORE_INSTRUCTIONS=${HARBOR_MORE_INSTRUCTIONS:-}
+    depends_on:
+      metadata:
+        condition: service_started
+    volumes:
+      - task-handoff:/handoff
+      - agent-handoff:/agent_handoff
+      - ../provision:/provision:ro
+      - ../instruction.md:/provision_instruction.md:ro
+      - ${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}:/host_plugin:ro
+    command: ["/usr/local/bin/google-cloud-provision-entrypoint.sh"]
+
+  main:
+    cap_add:
+      - NET_ADMIN
+    environment:
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
+      - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
+      - EXPECT_AGENT_METADATA_DISABLED=${EXPECT_AGENT_METADATA_DISABLED:-false}
+      - GOOGLE_CLOUD_DEVELOPER_PLUGIN=${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}
+      - HARBOR_MORE_INSTRUCTIONS=${HARBOR_MORE_INSTRUCTIONS:-}
+      # Go clients (e.g. Antigravity CLI) otherwise race an HTTP probe against a DNS check that
+      # expects this name to resolve to 169.254.169.254 off Google Cloud; this skips detection.
+      - GCE_METADATA_HOST=metadata.google.internal
+    depends_on:
+      metadata:
+        condition: service_started
+    volumes:
+      - agent-handoff:/agent_handoff:ro
+      - lifecycle:/lifecycle
+    command: ["/usr/local/bin/google-cloud-main-entrypoint.sh"]
+
+  google-mcp-proxy:
+    build:
+      context: ${CONTEXT_DIR}
+    pull_policy: build
+    environment:
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
+      - PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      metadata:
+        condition: service_started
+    command: ["python3", "/usr/local/bin/google-cloud-mcp-proxy.py"]
+
+  cleanup:
+    build:
+      context: ${CONTEXT_DIR}
+    pull_policy: build
+    environment:
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
+      - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
+    # Stopped before `main` on environment-wide stops (see google-cloud-cleanup-entrypoint.sh).
+    depends_on:
+      main:
+        condition: service_started
+    volumes:
+      - task-handoff:/handoff
+      - ../provision:/provision:ro
+      - lifecycle:/lifecycle:ro
+    # Time allowed for `terraform destroy` etc. after `docker compose down` sends SIGTERM.
+    stop_grace_period: 5m
+    command: ["/usr/local/bin/google-cloud-cleanup-entrypoint.sh"]
+
+volumes:
+  task-handoff:
+  agent-handoff:
+  lifecycle:

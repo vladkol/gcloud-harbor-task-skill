@@ -1,0 +1,79 @@
+FROM gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+
+ARG TF_VERSION=1.9.8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    iproute2 \
+    jq \
+    python3-venv \
+    unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /root/.config/gcloud/gce
+
+# Install Terraform and pre-cache the hashicorp/google provider in /opt/terraform-plugins
+# so Stage 3.3 `terraform destroy -auto-approve` runs offline in <1s.
+RUN ARCH="$(dpkg --print-architecture)" \
+    && curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_${ARCH}.zip" -o /tmp/terraform.zip \
+    && unzip -q /tmp/terraform.zip -d /usr/local/bin \
+    && chmod +x /usr/local/bin/terraform \
+    && rm -f /tmp/terraform.zip \
+    && mkdir -p /tmp/tf-preload /opt/terraform-plugins \
+    && printf '%s\n' \
+        'terraform {' \
+        '  required_providers {' \
+        '    google = {' \
+        '      source  = "hashicorp/google"' \
+        '      version = "~> 6.0"' \
+        '    }' \
+        '  }' \
+        '}' > /tmp/tf-preload/versions.tf \
+    && terraform -chdir=/tmp/tf-preload init -input=false -no-color \
+    && cp -R /tmp/tf-preload/.terraform/providers/* /opt/terraform-plugins/ \
+    && cp -f /tmp/tf-preload/.terraform.lock.hcl /opt/terraform-plugins/.terraform.lock.hcl \
+    && rm -rf /tmp/tf-preload
+
+# Create unprivileged `judge` user (no sudo, no root group) for Stage 3.2 so the
+# Linux kernel enforces read-only access to /tests and collected agent artifacts,
+# while giving the judge full read/write access to /judge_workspace and /home/judge.
+RUN useradd -m -u 1001 -s /bin/bash judge \
+    && mkdir -p /judge_workspace /home/judge/.config/gcloud \
+    && chown -R judge:judge /judge_workspace /home/judge
+
+# Install uv and pre-install google-antigravity SDK in /opt/judge-venv so
+# Stage 3.2 (LLM-as-a-Judge) starts immediately without network install delay.
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh \
+    && uv venv /opt/judge-venv --python python3 \
+    && uv pip install --python /opt/judge-venv/bin/python \
+        "google-antigravity>=0.1.8" \
+        "pydantic>=2.0" \
+    && chmod -R a+rX /opt/judge-venv
+
+RUN printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -euo pipefail' \
+    'for _ in $(seq 1 720); do' \
+    '  META_IP="$(getent ahostsv4 metadata | awk '\''NR==1 {print $1}'\'' || true)"' \
+    '  if [ -n "${META_IP}" ]; then' \
+    '    ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true' \
+    '    if curl -sf --max-time 2 -H "Metadata-Flavor: Google" http://169.254.169.254/computeMetadata/v1/project/project-id >/dev/null 2>&1; then' \
+    '      rm -f /root/.config/gcloud/gce /home/judge/.config/gcloud/gce' \
+    '      break' \
+    '    fi' \
+    '  fi' \
+    '  sleep 0.5' \
+    'done' \
+    > /usr/local/bin/setup-google-cloud-metadata-route.sh \
+    && chmod +x /usr/local/bin/setup-google-cloud-metadata-route.sh
+
+COPY . /tests
+# Install `/tests/resources/test.sh` at `/tests/test.sh` inside the container
+# so Harbor's separate verifier entrypoint invokes `/tests/test.sh`, while the
+# host `tests/` directory stays clean with only `verify.sh` and `rubric.md`.
+RUN cp -f /tests/resources/test.sh /tests/test.sh \
+    && chown -R root:root /tests \
+    && chmod -R u+rwX,go=rX /tests \
+    && chmod 0755 /tests/test.sh /tests/verify.sh /tests/resources/test.sh /tests/resources/judge.py 2>/dev/null || true
+
+WORKDIR /tests

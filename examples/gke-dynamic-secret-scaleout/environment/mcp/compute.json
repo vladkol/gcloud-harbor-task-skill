@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "compute": {
+      "type": "http",
+      "url": "http://google-mcp-proxy:9099/compute.googleapis.com/mcp",
+      "display_name": "Compute Engine",
+      "httpUrl": "https://compute.googleapis.com/mcp",
+      "authProviderType": "google_credentials",
+      "credentials": "agent",
+      "required_apis": [
+        "compute.googleapis.com"
+      ],
+      "required_roles": [
+        "roles/mcp.toolUser",
+        "roles/serviceusage.serviceUsageConsumer",
+        "roles/compute.viewer"
+      ]
+    }
+  }
+}

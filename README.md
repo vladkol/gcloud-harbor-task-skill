@@ -24,6 +24,7 @@ examples/                            # complete, runnable example tasks
 ├── gcs-bucket/                      #   simple: gcloud provisioning + cleanup.sh
 ├── cloud-run-troubleshoot/          #   complex: Terraform, packaged Python app, multiple obstacles
 ├── cloud-run-deploy-hermes-ssh/     #   open-ended: agent picks the workload (Cloud Run instance), SSH-only, Gemini
+├── gke-dynamic-secret-scaleout/     #   GKE: GCS config drift + node-pool scale-out causing 50% 500s
 └── google-cloud-permissions-audit/  #   sandbox-boundary checks (metadata lockdown, identity tokens)
 scripts/
 ├── check-shared-infra.sh            # shared files identical to the template in every example?

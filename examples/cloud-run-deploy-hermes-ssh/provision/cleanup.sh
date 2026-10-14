@@ -15,6 +15,7 @@ set -uo pipefail
 
 delete_agent_resources() {
   local project="$1" suffix="$2"
+  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
   if [ -z "${project}" ] || ! [[ "${suffix}" =~ ^[0-9a-f]{8}$ ]]; then
     echo "[cleanup] Missing project or unexpected RESOURCE_SUFFIX ('${suffix}'); skipping." >&2
     return 0
@@ -123,8 +124,8 @@ delete_agent_resources() {
     done
 
   # Artifact Registry repositories (all locations).
-  gcloud artifacts repositories list --project="${project}" --format='value(name)' 2>/dev/null |
-    grep -- "${suffix}" | while read -r repo; do
+  gcloud artifacts repositories list --project="${project}" --location=all --format=json 2>/dev/null |
+    jq -r '.[].name // empty' | grep -- "${suffix}" | while read -r repo; do
       loc="$(printf '%s' "${repo}" | sed -E 's#.*/locations/([^/]+)/.*#\1#')"
       echo "[cleanup] Deleting Artifact Registry repository ${repo}..."
       gcloud artifacts repositories delete "${repo##*/}" --location="${loc}" --project="${project}" --quiet >/dev/null 2>&1 || true

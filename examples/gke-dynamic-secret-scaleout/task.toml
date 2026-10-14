@@ -1,0 +1,48 @@
+version = "1.0"
+
+artifacts = [
+    "/logs/agent",
+    "/workspace",
+    { source = "/handoff", service = "metadata", exclude = [".provision_done", ".provision_rc", ".provision_ip"] },
+]
+
+[metadata]
+author_name = "Harbor Team"
+author_email = "team@harborframework.com"
+difficulty = "medium"
+category = "cloud-infrastructure"
+tags = ["google-cloud", "gke", "kubernetes", "secret-manager", "gcs", "troubleshooting", "llm-judge"]
+
+[verifier]
+timeout_sec = 900.0
+environment_mode = "separate"
+
+[verifier.env]
+JUDGE_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/container.viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+skills_dir = "/etc/google-cloud-task/skills"
+
+[environment.env]
+AGENT_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/container.admin,inRole:roles/storage.admin,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin"
+IDENTITY_ENDPOINT_ENABLED = "false"
+GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
+GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
+GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
+AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
+
+[environment.healthcheck]
+command = "test -f /tmp/.google_cloud_task_ready && ln -sf /agent_handoff/bin/kubectl /usr/local/bin/kubectl && ln -sf /agent_handoff/bin/gke-gcloud-auth-plugin /usr/local/bin/gke-gcloud-auth-plugin && ln -sf /agent_handoff/bin/gke-gcloud-auth-plugin /usr/lib/google-cloud-sdk/bin/gke-gcloud-auth-plugin"
+start_period_sec = 240.0
+start_interval_sec = 5.0
+interval_sec = 5.0
+timeout_sec = 10.0
+retries = 180

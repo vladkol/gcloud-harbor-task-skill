@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "cloud-assist": {
+      "type": "http",
+      "url": "http://google-mcp-proxy:9099/geminicloudassist.googleapis.com/mcp",
+      "display_name": "Gemini Cloud Assist",
+      "httpUrl": "https://geminicloudassist.googleapis.com/mcp",
+      "authProviderType": "google_credentials",
+      "credentials": "agent",
+      "required_apis": [
+        "geminicloudassist.googleapis.com"
+      ],
+      "required_roles": [
+        "roles/mcp.toolUser",
+        "roles/serviceusage.serviceUsageConsumer",
+        "roles/geminicloudassist.user"
+      ]
+    }
+  }
+}

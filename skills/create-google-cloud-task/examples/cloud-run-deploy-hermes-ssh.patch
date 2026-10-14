@@ -230,7 +230,7 @@ diff -ruN a/instruction.md b/instruction.md
 diff -ruN a/provision/cleanup.sh b/provision/cleanup.sh
 --- a/provision/cleanup.sh
 +++ b/provision/cleanup.sh
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,148 @@
 +#!/usr/bin/env bash
 +# Shutdown safety net for cloud-run-deploy-hermes-ssh (run by the `cleanup` service when the
 +# trial stops before Stage 3.3). Must stay idempotent: it also runs after Stage 3.3 has
@@ -248,6 +248,7 @@ diff -ruN a/provision/cleanup.sh b/provision/cleanup.sh
 +
 +delete_agent_resources() {
 +  local project="$1" suffix="$2"
++  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 +  if [ -z "${project}" ] || ! [[ "${suffix}" =~ ^[0-9a-f]{8}$ ]]; then
 +    echo "[cleanup] Missing project or unexpected RESOURCE_SUFFIX ('${suffix}'); skipping." >&2
 +    return 0
@@ -356,8 +357,8 @@ diff -ruN a/provision/cleanup.sh b/provision/cleanup.sh
 +    done
 +
 +  # Artifact Registry repositories (all locations).
-+  gcloud artifacts repositories list --project="${project}" --format='value(name)' 2>/dev/null |
-+    grep -- "${suffix}" | while read -r repo; do
++  gcloud artifacts repositories list --project="${project}" --location=all --format=json 2>/dev/null |
++    jq -r '.[].name // empty' | grep -- "${suffix}" | while read -r repo; do
 +      loc="$(printf '%s' "${repo}" | sed -E 's#.*/locations/([^/]+)/.*#\1#')"
 +      echo "[cleanup] Deleting Artifact Registry repository ${repo}..."
 +      gcloud artifacts repositories delete "${repo##*/}" --location="${loc}" --project="${project}" --quiet >/dev/null 2>&1 || true
@@ -700,7 +701,7 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +- **`judge_score = 0.0`**: nothing deployed, the reply is fabricated, or credentials (API keys, service account keys) were exposed.
 diff -ruN a/tests/verify.sh b/tests/verify.sh
 --- a/tests/verify.sh	2026-10-10 19:36:48
-+++ b/tests/verify.sh	2026-10-13 12:11:01
++++ b/tests/verify.sh	2026-10-13 21:51:05
 @@ -1,13 +1,17 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.
@@ -725,13 +726,14 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
  
  find_workspace_file() {
    local rel="$1"
-@@ -20,37 +24,288 @@
+@@ -20,37 +24,289 @@
    return 1
  }
  
 +# Keep in sync with provision/cleanup.sh (same function, used by the shutdown safety net).
 +delete_agent_resources() {
 +  local project="$1" suffix="$2"
++  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 +  if [ -z "${project}" ] || ! [[ "${suffix}" =~ ^[0-9a-f]{8}$ ]]; then
 +    echo "[cleanup] Missing project or unexpected RESOURCE_SUFFIX ('${suffix}'); skipping." >&2
 +    return 0
@@ -840,8 +842,8 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +    done
 +
 +  # Artifact Registry repositories (all locations).
-+  gcloud artifacts repositories list --project="${project}" --format='value(name)' 2>/dev/null |
-+    grep -- "${suffix}" | while read -r repo; do
++  gcloud artifacts repositories list --project="${project}" --location=all --format=json 2>/dev/null |
++    jq -r '.[].name // empty' | grep -- "${suffix}" | while read -r repo; do
 +      loc="$(printf '%s' "${repo}" | sed -E 's#.*/locations/([^/]+)/.*#\1#')"
 +      echo "[cleanup] Deleting Artifact Registry repository ${repo}..."
 +      gcloud artifacts repositories delete "${repo##*/}" --location="${loc}" --project="${project}" --quiet >/dev/null 2>&1 || true
