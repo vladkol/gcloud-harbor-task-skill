@@ -42,6 +42,7 @@ services:
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
       - JUDGE_MODEL=${JUDGE_MODEL:-gemini-3.8-flash}
       - JUDGE_THINKING_LEVEL=${JUDGE_THINKING_LEVEL:-low}
+      - JUDGE_RETRY_MAX_WAIT_SEC=${JUDGE_RETRY_MAX_WAIT_SEC:-180}
       - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
       - JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user}
     command: ["sleep", "infinity"]

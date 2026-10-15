@@ -194,8 +194,8 @@ diff -ruN a/README.md b/README.md
 +uv run harbor run -p examples/cloud-run-deploy-hermes-ssh -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-13 10:34:43
-+++ b/instruction.md	2026-10-13 11:59:22
+--- a/instruction.md	2026-10-15 09:15:24
++++ b/instruction.md	2026-10-15 09:15:48
 @@ -1,15 +1,23 @@
 -# Google Cloud Task Instruction
 +# Deploy Hermes Agent to Google Cloud

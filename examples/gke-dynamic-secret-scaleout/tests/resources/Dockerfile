@@ -46,7 +46,7 @@ RUN useradd -m -u 1001 -s /bin/bash judge \
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh \
     && uv venv /opt/judge-venv --python python3 \
     && uv pip install --python /opt/judge-venv/bin/python \
-        "google-antigravity>=0.1.8" \
+        "google-antigravity>=0.1.22" \
         "pydantic>=2.0" \
     && chmod -R a+rX /opt/judge-venv
 
@@ -75,5 +75,7 @@ RUN cp -f /tests/resources/test.sh /tests/test.sh \
     && chown -R root:root /tests \
     && chmod -R u+rwX,go=rX /tests \
     && chmod 0755 /tests/test.sh /tests/verify.sh /tests/resources/test.sh /tests/resources/judge.py 2>/dev/null || true
+
+ENV CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 WORKDIR /tests

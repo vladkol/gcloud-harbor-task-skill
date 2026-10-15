@@ -75,6 +75,7 @@ services:
       # Go clients (e.g. Antigravity CLI) otherwise race an HTTP probe against a DNS check that
       # expects this name to resolve to 169.254.169.254 off Google Cloud; this skips detection.
       - GCE_METADATA_HOST=metadata.google.internal
+      - CLOUDSDK_CORE_DISABLE_PROMPTS=1
     depends_on:
       metadata:
         condition: service_started

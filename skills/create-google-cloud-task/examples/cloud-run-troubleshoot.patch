@@ -178,8 +178,8 @@ diff -ruN a/README.md b/README.md
 +uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-13 10:34:43
-+++ b/instruction.md	2026-10-13 10:39:17
+--- a/instruction.md	2026-10-15 09:15:24
++++ b/instruction.md	2026-10-15 09:15:45
 @@ -1,15 +1,16 @@
 -# Google Cloud Task Instruction
 +# Google Cloud Task: Troubleshoot & Fix Broken Cloud Run Service
@@ -909,8 +909,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +echo "Cloud Run remediation complete."
 diff -ruN a/task.toml b/task.toml
 --- a/task.toml	2026-10-12 22:47:00
-+++ b/task.toml	2026-10-12 22:47:00
-@@ -11,12 +11,15 @@
++++ b/task.toml	2026-10-15 09:06:28
+@@ -11,14 +11,17 @@
  author_email = "team@harborframework.com"
  difficulty = "medium"
  category = "cloud-infrastructure"
@@ -925,8 +925,11 @@ diff -ruN a/task.toml b/task.toml
 +IDENTITY_ENDPOINT_ENABLED = "true"
 +
  [agent]
- timeout_sec = 600.0
+-timeout_sec = 600.0
++timeout_sec = 1800.0
  
+ [environment]
+ build_timeout_sec = 600.0
 @@ -28,30 +31,18 @@
  skills_dir = "/etc/google-cloud-task/skills"
  

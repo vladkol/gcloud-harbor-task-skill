@@ -274,6 +274,7 @@ rm -f /home/judge/.config/gcloud/credentials.db /home/judge/.config/gcloud/acces
 
 if ! is_roles_disabled "${JUDGE_AVAILABLE_ROLES:-}"; then
   /usr/local/bin/setup-google-cloud-metadata-route.sh || true
+  runuser -u judge -- gcloud config set core/disable_prompts true --quiet >/dev/null 2>&1 || true
   if [ -n "${PROJECT_ID}" ]; then
     runuser -u judge -- gcloud config set project "${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
   fi
@@ -297,11 +298,13 @@ elif [ -f /tests/rubric.md ]; then
       USER=judge \
       LOGNAME=judge \
       PATH="/usr/local/bin:/usr/bin:/bin:/usr/lib/google-cloud-sdk/bin" \
+      CLOUDSDK_CORE_DISABLE_PROMPTS=1 \
       GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" \
       GOOGLE_CLOUD_REGION="${REGION}" \
       GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}" \
       JUDGE_MODEL="${JUDGE_MODEL:-gemini-3.8-flash}" \
       JUDGE_THINKING_LEVEL="${JUDGE_THINKING_LEVEL:-low}" \
+      JUDGE_RETRY_MAX_WAIT_SEC="${JUDGE_RETRY_MAX_WAIT_SEC:-180}" \
       /opt/judge-venv/bin/python /tests/resources/judge.py \
         --rubric /tests/rubric.md \
         --instruction /tests/instruction.md \

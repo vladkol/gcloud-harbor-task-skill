@@ -51,7 +51,8 @@ RUN chmod 0644 /etc/profile.d/google_cloud_task.sh \
         /usr/local/bin/google-cloud-mcp-proxy.py \
     && printf '\n[ -f /etc/profile.d/google_cloud_task.sh ] && . /etc/profile.d/google_cloud_task.sh\n' >> /etc/bash.bashrc
 
-# Auto-source Stage 1 exports in non-interactive bash shells too.
-ENV BASH_ENV=/etc/profile.d/google_cloud_task.sh
+# Auto-source Stage 1 exports in non-interactive bash shells too, and disable interactive gcloud prompts.
+ENV BASH_ENV=/etc/profile.d/google_cloud_task.sh \
+    CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 WORKDIR /workspace

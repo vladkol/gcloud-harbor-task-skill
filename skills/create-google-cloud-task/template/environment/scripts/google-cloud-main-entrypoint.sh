@@ -48,6 +48,7 @@ case "${AGENT_AVAILABLE_ROLES:-}" in
     /usr/local/bin/setup-google-cloud-metadata-route.sh
     rm -f /root/.config/gcloud/gce
     gcloud auth print-access-token >/dev/null
+    gcloud config set core/disable_prompts true --quiet >/dev/null 2>&1 || true
     if [ -n "${GOOGLE_CLOUD_PROJECT:-}" ]; then
       gcloud config set project "${GOOGLE_CLOUD_PROJECT}" --quiet >/dev/null 2>&1 || true
     fi

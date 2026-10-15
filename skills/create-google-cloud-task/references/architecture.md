@@ -109,6 +109,7 @@ Harbor's lifecycle in separate-verifier mode (`src/harbor/trial/single_step.py`)
   - Enables `aiplatform.googleapis.com` if needed, then locks the metadata sidecar to `JUDGE_AVAILABLE_ROLES`.
   - Makes `/tests`, `/logs/agent`, `/workspace`, `/handoff` and `/logs/artifacts` read-only (`tfstate`, `api_keys.txt`, and `agent_env.sh` stay root-only).
   - Runs `tests/resources/judge.py` (Antigravity SDK, model `JUDGE_MODEL`, default `gemini-3.8-flash`) as the unprivileged `judge` user, with the rubric `tests/rubric.md`.
+  - Retries transient model-API failures. The SDK's own `RetryConfig` covers 429/503 responses, but a dropped connection (an HTTP/2 GOAWAY with `server_shutting_down`, `UNAVAILABLE`, a connection reset) ends the SDK session with a terminal error. `judge.py` then starts a fresh session with exponential backoff (5 s, doubling, capped at 60 s, with jitter) until `JUDGE_RETRY_MAX_WAIT_SEC` (default 180) seconds of waiting are used up. Non-transient errors, such as an unparseable verdict, fail immediately. `judge_report.json` records `token_usage.n_attempts`, and tokens from failed attempts are included in the totals.
   - Outputs:
     - `judge_report.json` (verdict, criteria, `trajectory_analysis`, `token_usage`)
     - `judge_trajectory.json`

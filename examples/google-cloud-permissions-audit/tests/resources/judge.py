@@ -14,6 +14,11 @@ Runs as the unprivileged `judge` Linux user (`uid=1001`):
   3. `trajectory_analysis.md` (narrative markdown report covering the problem,
      obstacles faced, discoveries made, tools & techniques used, result, and
      judge token usage)
+- Retries transient model-API failures. The SDK retries 429/503 responses on its
+  own, but a dropped connection (for example an HTTP/2 GOAWAY with
+  `server_shutting_down`) ends the session with a terminal error, so the whole
+  judge session is restarted with exponential backoff, for up to
+  `JUDGE_RETRY_MAX_WAIT_SEC` seconds of total waiting (default 180).
 """
 
 from __future__ import annotations
@@ -23,16 +28,20 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import sys
 import urllib.request
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from google.antigravity import (  # ty: ignore[unresolved-import]
     Agent,
     CapabilitiesConfig,
     LocalAgentConfig,
+    ModelAPIRetryConfig,
+    RetryConfig,
     ThinkingLevel,
 )
 from google.antigravity.hooks import policy  # ty: ignore[unresolved-import]
@@ -65,6 +74,7 @@ class JudgeTokenUsage(BaseModel):
     thoughts_token_count: int = 0
     total_token_count: int = 0
     n_model_steps: int = 0
+    n_attempts: int = 1
 
 
 class JudgeVerdict(BaseModel):
@@ -85,6 +95,100 @@ def _fetch_project_from_metadata() -> str:
     )
     with urllib.request.urlopen(req, timeout=5) as resp:
         return resp.read().decode("utf-8").strip()
+
+
+# Same unbounded limit as `RetryConfig.benchmark()` (max uint32).
+_SDK_API_MAX_RETRIES = 4_294_967_295
+
+# Failures worth retrying. Some never reach an HTTP status: an HTTP/2 GOAWAY
+# ("server_shutting_down") drops the connection mid-request, and the SDK reports
+# it as a terminal error instead of retrying it.
+_TRANSIENT_ERROR_RE = re.compile(
+    r"GOAWAY|server_shutting_down|\bUNAVAILABLE\b|Service Unavailable"
+    r"|RESOURCE_EXHAUSTED|Too Many Requests|Bad Gateway|Gateway Timeout"
+    r"|(?:status|code|error|HTTP)[^0-9\n]{0,10}(?:429|500|502|503|504)\b"
+    r"|connection (?:reset|refused|closed)|broken pipe|unexpected EOF"
+    r"|deadline exceeded|timed out|timeout|stream was interrupted",
+    re.IGNORECASE,
+)
+
+_T = TypeVar("_T")
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    """True if `exc`, or any exception in its cause/context chain, looks transient."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _TRANSIENT_ERROR_RE.search(str(current)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _retry_delays(
+    max_total_wait: float,
+    initial: float = 5.0,
+    multiplier: float = 2.0,
+    cap: float = 60.0,
+    jitter: float = 0.2,
+    rng: Callable[[], float] = random.random,
+) -> list[float]:
+    """Exponential backoff delays (with +/- `jitter` fraction) that sum to `max_total_wait`."""
+    delays: list[float] = []
+    total = 0.0
+    n = 0
+    while total < max_total_wait:
+        base = min(cap, initial * multiplier**n)
+        delay = base * (1.0 + jitter * (2.0 * rng() - 1.0))
+        delay = min(max(delay, 0.0), max_total_wait - total)
+        if delay <= 0.0:
+            break
+        delays.append(delay)
+        total += delay
+        n += 1
+    return delays
+
+
+async def _retry_transient(
+    fn: Callable[[int], Awaitable[_T]],
+    max_total_wait: float,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    jitter: float = 0.2,
+    rng: Callable[[], float] = random.random,
+) -> tuple[_T, int]:
+    """Calls `fn(attempt)` until it succeeds, retrying transient errors with backoff.
+
+    Non-transient errors are raised immediately. Transient errors are raised once
+    the total waiting time would exceed `max_total_wait` seconds.
+    Returns `(result, attempts)`.
+    """
+    delays = iter(_retry_delays(max_total_wait, jitter=jitter, rng=rng))
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return await fn(attempt), attempt
+        except Exception as exc:
+            if not _is_transient_error(exc):
+                raise
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            print(
+                f"[Stage 3.2] Judge attempt {attempt} failed with a transient error; "
+                f"retrying in {delay:.1f}s: {exc}",
+                flush=True,
+            )
+            await sleep(delay)
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
 
 
 def _extract_json_verdict(text: str) -> JudgeVerdict:
@@ -173,6 +277,7 @@ def _render_trajectory_analysis_md(
         "| :--- | ---: |",
         f"| Judge Model | `{model_name}` |",
         f"| Model Steps | {usage.n_model_steps:,} |",
+        f"| Attempts | {usage.n_attempts:,} |",
         f"| Input Tokens (Prompt) | {usage.prompt_token_count:,} |",
         f"| Cached Input Tokens | {usage.cached_content_token_count:,} |",
         f"| Output Tokens (Candidates) | {usage.candidates_token_count:,} |",
@@ -298,69 +403,106 @@ async def run_judge(
         if p.exists()
     ]
 
-    config = LocalAgentConfig(
-        model=model_name,
-        vertex=True,
-        project=project_id,
-        location=location,
-        system_instructions=system_instructions,
-        capabilities=CapabilitiesConfig(),
-        policies=[policy.allow_all()],
-        workspaces=workspaces,
-        save_dir=str(judge_workspace / ".ag_session"),
-        app_data_dir=str(judge_workspace / ".ag_appdata"),
-    ).eval(thinking_level=thinking_level)
+    retry_config = RetryConfig(
+        api_retry=ModelAPIRetryConfig(
+            max_retries=_SDK_API_MAX_RETRIES,
+            initial_sleep_duration_ms=1000,
+            exponential_multiplier=2.0,
+        )
+    )
+    max_retry_wait = _env_float("JUDGE_RETRY_MAX_WAIT_SEC", 180.0)
 
-    steps_log: list[dict[str, Any]] = []
-    final_message = ""
     token_usage = JudgeTokenUsage()
+    failed_attempts: list[dict[str, Any]] = []
 
     print(
         f"[Stage 3.2] Running Antigravity SDK Judge (user={os.environ.get('USER', 'unknown')}, "
         f"uid={os.getuid()}, model={model_name}, thinking_level={thinking_level.value}, "
-        f"project={project_id}, location={location})..."
+        f"project={project_id}, location={location}, "
+        f"retry_max_wait={max_retry_wait:.0f}s)...",
+        flush=True,
     )
 
-    async with Agent(config) as agent:
-        await agent.conversation.send(prompt)
-        async for step in agent.conversation.receive_steps():
-            if step.status != StepStatus.DONE:
-                continue
-            if step.source == StepSource.USER:
-                continue
+    async def _judge_session(attempt: int) -> tuple[str, list[dict[str, Any]]]:
+        # Each attempt starts a fresh session: a terminal SDK error cannot be resumed.
+        config = LocalAgentConfig(
+            model=model_name,
+            vertex=True,
+            project=project_id,
+            location=location,
+            system_instructions=system_instructions,
+            capabilities=CapabilitiesConfig(),
+            policies=[policy.allow_all()],
+            retry_config=retry_config,
+            workspaces=workspaces,
+            save_dir=str(judge_workspace / ".ag_session" / f"attempt-{attempt}"),
+            app_data_dir=str(judge_workspace / ".ag_appdata" / f"attempt-{attempt}"),
+        ).eval(thinking_level=thinking_level)
 
-            entry: dict[str, Any] = {
-                "step_id": len(steps_log) + 1,
-                "source": "agent" if step.source == StepSource.MODEL else "system",
-                "message": step.content or "",
-            }
-            if step.source == StepSource.MODEL:
-                token_usage.n_model_steps += 1
-                if step.thinking:
-                    entry["thinking"] = step.thinking
-                if step.tool_calls:
-                    entry["tool_calls"] = [
-                        {
-                            "id": tc.id,
-                            "name": tc.name,
-                            "args": tc.args or {},
-                            "output": getattr(tc, "output", None),
+        steps_log: list[dict[str, Any]] = []
+        final_message = ""
+        try:
+            async with Agent(config) as agent:
+                try:
+                    await agent.conversation.send(prompt)
+                    async for step in agent.conversation.receive_steps():
+                        if step.status != StepStatus.DONE:
+                            continue
+                        if step.source == StepSource.USER:
+                            continue
+
+                        entry: dict[str, Any] = {
+                            "step_id": len(steps_log) + 1,
+                            "source": "agent"
+                            if step.source == StepSource.MODEL
+                            else "system",
+                            "message": step.content or "",
                         }
-                        for tc in step.tool_calls
-                    ]
-                if step.content:
-                    final_message = step.content
-            steps_log.append(entry)
-
-        total_um = getattr(agent.conversation, "total_usage", None)
-        if total_um is not None:
-            token_usage.prompt_token_count = total_um.prompt_token_count or 0
-            token_usage.cached_content_token_count = (
-                total_um.cached_content_token_count or 0
+                        if step.source == StepSource.MODEL:
+                            token_usage.n_model_steps += 1
+                            if step.thinking:
+                                entry["thinking"] = step.thinking
+                            if step.tool_calls:
+                                entry["tool_calls"] = [
+                                    {
+                                        "id": tc.id,
+                                        "name": tc.name,
+                                        "args": tc.args or {},
+                                        "output": getattr(tc, "output", None),
+                                    }
+                                    for tc in step.tool_calls
+                                ]
+                            if step.content:
+                                final_message = step.content
+                        steps_log.append(entry)
+                finally:
+                    # Tokens spent on failed attempts are still billed: accumulate.
+                    total_um = getattr(agent.conversation, "total_usage", None)
+                    if total_um is not None:
+                        token_usage.prompt_token_count += (
+                            total_um.prompt_token_count or 0
+                        )
+                        token_usage.cached_content_token_count += (
+                            total_um.cached_content_token_count or 0
+                        )
+                        token_usage.candidates_token_count += (
+                            total_um.candidates_token_count or 0
+                        )
+                        token_usage.thoughts_token_count += (
+                            total_um.thoughts_token_count or 0
+                        )
+                        token_usage.total_token_count += total_um.total_token_count or 0
+        except Exception as exc:
+            failed_attempts.append(
+                {"attempt": attempt, "error": str(exc), "n_steps": len(steps_log)}
             )
-            token_usage.candidates_token_count = total_um.candidates_token_count or 0
-            token_usage.thoughts_token_count = total_um.thoughts_token_count or 0
-            token_usage.total_token_count = total_um.total_token_count or 0
+            raise
+        return final_message, steps_log
+
+    (final_message, steps_log), attempts = await _retry_transient(
+        _judge_session, max_total_wait=max_retry_wait
+    )
+    token_usage.n_attempts = attempts
 
     verdict = _extract_json_verdict(final_message)
     verdict.token_usage = token_usage
@@ -371,6 +513,7 @@ async def run_judge(
             {
                 "model": model_name,
                 "token_usage": token_usage.model_dump(),
+                "failed_attempts": failed_attempts,
                 "steps": steps_log,
             },
             indent=2,
@@ -397,7 +540,7 @@ async def run_judge(
         f"cached={token_usage.cached_content_token_count:,}, "
         f"output={token_usage.candidates_token_count:,}, "
         f"thoughts={token_usage.thoughts_token_count:,}, "
-        f"steps={token_usage.n_model_steps})"
+        f"steps={token_usage.n_model_steps}, attempts={token_usage.n_attempts})"
     )
     return verdict
 

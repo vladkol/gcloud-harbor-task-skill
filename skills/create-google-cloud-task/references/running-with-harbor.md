@@ -22,6 +22,7 @@
 | `AGY_ADC_AUTH=true` | for `-a antigravity-cli` | Read by Harbor's Antigravity CLI harness on the host: `agy` authenticates with ADC, which inside `main` is the agent's own downscoped token from the metadata sidecar. No API key involved. Also the default for `AGENT_GEMINI_PLATFORM_INFERENCE` |
 | `AGENT_GEMINI_PLATFORM_INFERENCE` | no | Defaults to `AGY_ADC_AUTH`, else `false`. When true, Stage 1 enables `aiplatform.googleapis.com` and the agent's token gets `inRole:roles/aiplatform.rapidevalServiceAgent` (only `aiplatform.endpoints.predict`). Set it explicitly for other agents that call Gemini Enterprise Agent Platform (Vertex AI) with ADC. Can't be combined with `AGENT_AVAILABLE_ROLES=none` |
 | `JUDGE_MODEL` / `JUDGE_THINKING_LEVEL` | no | Judge model (default `gemini-3.8-flash`) and thinking level (default `low`) |
+| `JUDGE_RETRY_MAX_WAIT_SEC` | no | Total seconds the judge may spend waiting between retries of transient model-API failures, such as an HTTP/2 GOAWAY or `UNAVAILABLE` (default `180`). Each retry starts a fresh judge session; `0` disables retries |
 | `PODMAN_COMPOSE_WARNING_LOGS=false` | with Podman's `docker` shim | Silences Podman's compose banner, which otherwise corrupts Harbor's stdout parsing |
 | Agent keys | other agents | As documented by Harbor and the `harbor-cli` skill |
 
