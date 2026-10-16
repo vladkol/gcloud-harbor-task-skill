@@ -908,8 +908,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +cat /workspace/health_response.json
 +echo "Cloud Run remediation complete."
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-12 22:47:00
-+++ b/task.toml	2026-10-15 09:06:28
+--- a/task.toml	2026-10-15 15:31:29
++++ b/task.toml	2026-10-15 15:10:49
 @@ -11,14 +11,17 @@
  author_email = "team@harborframework.com"
  difficulty = "medium"
@@ -965,8 +965,8 @@ diff -ruN a/task.toml b/task.toml
 +start_interval_sec = 2.0
 +interval_sec = 3.0
  timeout_sec = 10.0
--retries = 20
-+retries = 40
+-retries = 90
++retries = 120
 diff -ruN a/tests/rubric.md b/tests/rubric.md
 --- a/tests/rubric.md	2026-10-10 15:43:03
 +++ b/tests/rubric.md	2026-10-11 14:10:46

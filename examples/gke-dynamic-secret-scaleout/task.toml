@@ -45,4 +45,4 @@ start_period_sec = 240.0
 start_interval_sec = 5.0
 interval_sec = 5.0
 timeout_sec = 10.0
-retries = 180
+retries = 240

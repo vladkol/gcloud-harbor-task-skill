@@ -570,8 +570,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +
 +echo "[solve] Done. SSH with: ${SSH_CMD}"
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-12 22:47:00
-+++ b/task.toml	2026-10-13 08:47:42
+--- a/task.toml	2026-10-15 15:31:29
++++ b/task.toml	2026-10-15 15:10:51
 @@ -9,16 +9,18 @@
  [metadata]
  author_name = "Harbor Team"
@@ -633,8 +633,8 @@ diff -ruN a/task.toml b/task.toml
 +start_interval_sec = 2.0
 +interval_sec = 3.0
  timeout_sec = 10.0
--retries = 20
-+retries = 60
+-retries = 90
++retries = 100
 diff -ruN a/tests/rubric.md b/tests/rubric.md
 --- a/tests/rubric.md	2026-10-10 15:43:03
 +++ b/tests/rubric.md	2026-10-12 18:24:04
