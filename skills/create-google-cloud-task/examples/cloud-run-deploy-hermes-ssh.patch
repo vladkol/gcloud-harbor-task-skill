@@ -570,8 +570,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +
 +echo "[solve] Done. SSH with: ${SSH_CMD}"
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-15 15:31:29
-+++ b/task.toml	2026-10-15 15:10:51
+--- a/task.toml	2026-10-22 15:07:18
++++ b/task.toml	2026-10-22 15:07:47
 @@ -9,16 +9,18 @@
  [metadata]
  author_name = "Harbor Team"
@@ -595,7 +595,7 @@ diff -ruN a/task.toml b/task.toml
  
  [environment]
  build_timeout_sec = 600.0
-@@ -28,30 +30,22 @@
+@@ -28,24 +30,16 @@
  skills_dir = "/etc/google-cloud-task/skills"
  
  [environment.env]
@@ -625,16 +625,13 @@ diff -ruN a/task.toml b/task.toml
  AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
  
  [environment.healthcheck]
- command = "test -f /tmp/.google_cloud_task_ready"
--start_period_sec = 45.0
--start_interval_sec = 1.0
--interval_sec = 2.0
-+start_period_sec = 90.0
-+start_interval_sec = 2.0
-+interval_sec = 3.0
- timeout_sec = 10.0
--retries = 90
-+retries = 100
+@@ -53,5 +47,5 @@
+ start_period_sec = 10.0
+ start_interval_sec = 2.0
+ interval_sec = 2.0
+-timeout_sec = 300.0
++timeout_sec = 600.0
+ retries = 3
 diff -ruN a/tests/rubric.md b/tests/rubric.md
 --- a/tests/rubric.md	2026-10-10 15:43:03
 +++ b/tests/rubric.md	2026-10-12 18:24:04

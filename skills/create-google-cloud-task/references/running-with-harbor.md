@@ -4,18 +4,18 @@
 
 - **Harbor:** [harbor-framework/harbor](https://github.com/harbor-framework/harbor). Install it with `uv tool install harbor`, or run `uv run harbor …` from a Harbor checkout. It must support `--mcp-config`, separate verifier environments (`[verifier] environment_mode = "separate"`), and service-scoped artifacts (`{ source, service }`).
 - **A local container runtime with Compose:** Docker Engine plus the Compose v2 plugin, or Podman 5 plus a compose provider (see below).
-- **Application Default Credentials:** `gcloud auth application-default login`. The identity needs `roles/editor` + `roles/iam.securityAdmin` (and `roles/iap.tunnelResourceAccessor` for SSH tasks) on the project for the default `ADMIN_AVAILABLE_ROLES`. No `roles/owner` is needed anywhere. With `GOOGLE_TASK_RUNNER_SA=auto` the ADC identity also needs to create service accounts and set IAM policies (editor + security admin cover both).
+- **Application Default Credentials:** `gcloud auth application-default login`. The identity needs `roles/editor` + `roles/iam.securityAdmin` (and `roles/iap.tunnelResourceAccessor` for SSH tasks) on the project for the default `ADMIN_AVAILABLE_ROLES` and `GOOGLE_TASK_RUNNER_SA=auto` bootstrap. No `roles/owner` is needed anywhere.
 - **A disposable Google Cloud project.** Tasks create and delete real resources there.
 
 ## Environment variables (exported in the shell that runs `harbor run`)
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `GOOGLE_ADC_JSON` | yes | `"$(cat ~/.config/gcloud/application_default_credentials.json)"`. Only the `metadata`, `google-mcp-proxy` and `cleanup` containers receive it |
+| `GOOGLE_ADC_JSON` | yes (local); optional on GCE / Cloud Build | `"$(cat ~/.config/gcloud/application_default_credentials.json)"`. Only the `metadata`, `google-mcp-proxy` and `cleanup` containers receive it; when omitted on GCE / Cloud Build, `metadata` uses the host VM's attached service account via the GCE metadata server while all other containers are blocked from reaching the host metadata server |
 | `GOOGLE_CLOUD_PROJECT` | yes | Target project; one per concurrent trial |
 | `GOOGLE_CLOUD_REGION` | yes | For example `us-central1` |
 | `GOOGLE_CLOUD_LOCATION` | no | Default `global` |
-| `GOOGLE_TASK_RUNNER_SA` | no | Trial identity. Empty (default): every token is minted from the host ADC. `auto`: the `metadata` sidecar creates (if missing) `harbor-task-runner@<project>.iam.gserviceaccount.com`, grants it `roles/editor`, `roles/iam.securityAdmin` and `roles/iap.tunnelResourceAccessor`, grants the ADC principal `roles/iam.serviceAccountTokenCreator` on it, and then mints **all** tokens (every stage, cleanup, MCP proxy) by impersonating it. They are still downscoped per stage. An email uses an existing service account without bootstrapping it. Use it when the ADC principal is outside the project's organization: OS Login (Cloud Run / Compute SSH) rejects such users without an org-level `roles/compute.osLoginExternalUser` grant. The first trial in a project waits for IAM propagation (about 1 to 2 minutes). The account is persistent: task cleanup never deletes it |
+| `GOOGLE_TASK_RUNNER_SA` | no | Trial identity. Defaults to `auto`: the `metadata` sidecar creates (if missing) `harbor-task-runner@<project>.iam.gserviceaccount.com`, grants it `roles/editor`, `roles/iam.securityAdmin`, `roles/storage.admin`, `roles/iap.tunnelResourceAccessor` and `roles/aiplatform.user`, grants the ADC principal `roles/iam.serviceAccountTokenCreator` on it, waits for newly added project permissions to propagate, and then mints **all** tokens (every stage, cleanup, MCP proxy) by impersonating it. They are still downscoped per stage. An email uses an existing service account without bootstrapping it; `none` uses the host ADC directly. Because `auto` runs as a project-local service account, OS Login (Cloud Run / Compute SSH) and `apikeys.googleapis.com` work even when the host ADC user is outside the project's organization or uses `gcloud`'s shared OAuth client. The account is persistent: task cleanup never deletes it |
 | `GOOGLE_MCP_SERVERS` | no | Enables Google remote MCP servers; use it together with `--mcp-config` (see `google-mcp.md`) |
 | `GOOGLE_CLOUD_DEVELOPER_PLUGIN` | no | Enables the `google-cloud-developer` plugin (`true` for the official repo, or a custom GitHub tree URL / fork). Also provisions a restricted `DEVELOPERKNOWLEDGE_API_KEY` |
 | `HARBOR_MORE_INSTRUCTIONS` | no | Extra instructions passed to the agent via `$HARBOR_MORE_INSTRUCTIONS` and `/workspace/resources.txt` (e.g. `"Always use the retrieving-developer-knowledge skill."`) |
@@ -36,8 +36,7 @@ The same rule applies to `AGY_ADC_AUTH`: **export it, never pass it with `--ae`.
 export GOOGLE_ADC_JSON="$(cat ~/.config/gcloud/application_default_credentials.json)"
 export GOOGLE_CLOUD_PROJECT=my-sandbox-project
 export GOOGLE_CLOUD_REGION=my-region
-# Optional: run trials as a project-local service account (needed for SSH tasks when your
-# ADC user is outside the project's organization)
+# Optional: defaults to `auto` (`harbor-task-runner@<project>`). Set `none` to use host ADC directly.
 export GOOGLE_TASK_RUNNER_SA=auto
 
 # Reference solution (expect reward 1.0)
@@ -75,11 +74,46 @@ These tasks need multi-service Compose, `NET_ADMIN`, sidecar artifacts, and SIGT
 - Use **one Google Cloud project per concurrent trial**. `RESOURCE_SUFFIX` keeps names unique, but quotas and IAM changes are shared per project.
 - Start each `harbor run` as its own process. Backgrounding several `harbor run … &` inside one shell that then exits kills them, which leaves provisioned resources behind.
 
+## Running in Google Cloud Build (`scripts/cloud_build_runner.py`)
+
+For remote or multi-trial execution across a pool of disposable sandbox projects, use [`../scripts/cloud_build_runner.py`](../scripts/cloud_build_runner.py) (zero external dependencies; uses Python 3.10+ stdlib and `gcloud`).
+
+```bash
+# Bootstrap the worker project + sandbox projects and run 4 trials across 2 sandbox projects
+uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
+  --project my-worker-project \
+  --region us-central1 \
+  --sandbox-project my-sandbox-1 \
+  --sandbox-project my-sandbox-2 \
+  -p examples/cloud-run-troubleshoot \
+  -n 4 \
+  --plugin .local/google-cloud-developer \
+  --mcp-config examples/cloud-run-troubleshoot/environment/mcp/google-developer-knowledge.json \
+  -y \
+  -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium
+```
+
+- **Worker project & region resolution:**
+  - Reads `./.env` from the current directory if present.
+  - `--project` falls back to `GOOGLE_CLOUD_PROJECT`, then `gcloud config get-value project` (fails if unset).
+  - `--region` falls back to `gcloud config get-value compute/region` (prints a prominent warning banner), or prompts interactively with default `us-central1` (auto-selected with `-y`/`--yes`).
+- **Bootstrap:**
+  - Ensures the Cloud Build Service Account (`--service-account`, default `harbor-cloud-build-runner@<worker-project>.iam.gserviceaccount.com`) exists with minimal worker-project roles (`roles/logging.logWriter`, `roles/serviceusage.serviceUsageConsumer`), write access to the jobs bucket (`--bucket`, default `harbor-jobs-<worker-project>`), and `roles/editor` + `roles/iam.securityAdmin` on every `--sandbox-project`.
+  - Grants the launching user `roles/iam.serviceAccountTokenCreator` and `roles/iam.serviceAccountUser` on the Cloud Build SA. Prompts for confirmation before modifying an existing bucket's IAM or granting user roles on a custom SA (unless `-y`/`--yes`).
+- **Full-repo staging with `.gitignore`/`.gcloudignore` & explicit includes:**
+  - Stages the workspace preserving all relative paths into a deterministic, content-addressed archive (`gs://<bucket>/staging/<sha256>.tar.gz`) while honoring `.gitignore` and `.gcloudignore` rules (including `#!include:.gitignore`).
+  - Automatically force-includes any relative folder or file specified via `-p`/`--path`, `--skill`, `--plugin`, `--plugin-host-path`, `--mcp-config`, or `--include` (even when located inside an ignored directory such as `.local/`).
+  - Folders passed via `--skill` or `--plugin` can contain standalone skills (`SKILL.md` or `skills/*/SKILL.md`) or full plugins (`plugin.json` or `plugins/*/plugin.json`, `rules/`) at any nesting depth and are automatically wired into the agent configuration.
+  - Harbor's `metadata` sidecar authenticates against the Cloud Build VM's ambient GCE metadata server (`169.254.169.254`, with host-relay fallback) when `GOOGLE_ADC_JSON` is omitted, while policy routing and `unreachable` routes ensure no other container (`provision`, `main`, `google-mcp-proxy`, `cleanup`, or the verifier's `main`) can ever reach the host GCE metadata server. Requires **zero service account keys** and **no user credentials** on the worker.
+- **Project pool rotation & multi-trial assembly:**
+  - Runs up to `len(--sandbox-project)` Cloud Build builds concurrently, polling build status every `>= 30s` locally while each Cloud Build step streams its Harbor `job.log` to Cloud Build stdout in real time, and rotates freed sandbox projects across remaining trials.
+  - Always copies each build's `jobs/$JOB_ID` to `gs://<bucket>/jobs/$BUILD_ID` (even on failure), and assembles multi-trial runs into a single unified Harbor job directory (`jobs/<job-name>/` locally, defaulting to `YYYY-MM-DD__HH-MM-SS`, and `gs://<bucket>/jobs/<job-name>__<short-id>/` in GCS so concurrent users never collide) with merged `result.json` stats (`metrics`, `pass_at_k`, `reward_stats`, `exception_stats`, token/cost totals) and per-trial `environment.kwargs` tags (`sandbox_project`, `worker_project`, `region`, `cloud_build_id`) in `config.json` and `result.json` ready for `uv run harbor view jobs`.
+
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
-| `HealthcheckError … test -f /tmp/.google_cloud_task_ready` | `main` exited. Check `docker logs <trial>-main-1` and `/handoff/provision.log` in the artifacts. Common causes: Stage 1 failed; a missing `GOOGLE_ADC_JSON` / `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_REGION`; gcloud can't get a token from the metadata sidecar |
+| `HealthcheckError … /tmp/.google_cloud_task_ready` | `main` exited or Stage 1 failed (`.provision_rc != 0`). Check `docker logs <trial>-main-1` and `/handoff/provision.log` in the artifacts. Common causes: Stage 1 failed; a missing `GOOGLE_ADC_JSON` / `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_REGION`; gcloud can't get a token from the metadata sidecar |
 | `gcloud crashed (MetadataServerException): The request is rejected` | Something returned 403 to gcloud's ID-token fetch. The current template returns 404 when identity tokens are disabled; make sure the task's `environment/` is in sync with the template |
 | `Agent install failed: '>>>> Executing external compose provider…'` | Podman's compose banner. Export `PODMAN_COMPOSE_WARNING_LOGS=false` |
 | An MCP call returns 403 from the proxy | The server isn't in `GOOGLE_MCP_SERVERS`, or its `url` doesn't match its `httpUrl` (see the proxy's startup log) |

@@ -49,14 +49,33 @@ from google.antigravity.types import (  # ty: ignore[unresolved-import]
     StepSource,
     StepStatus,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _coerce_str(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return "\n".join(
+            f"- {item}" if not str(item).startswith("-") else str(item) for item in v
+        )
+    if isinstance(v, dict):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v)
 
 
 class CriterionScore(BaseModel):
     name: str
     score: float = Field(ge=0.0, le=1.0)
     weight: float = Field(default=1.0, ge=0.0)
-    reasoning: str
+    reasoning: str = ""
+
+    @field_validator("name", "reasoning", mode="before")
+    @classmethod
+    def _validate_str(cls, v: Any) -> str:
+        return _coerce_str(v)
 
 
 class TrajectoryNarrative(BaseModel):
@@ -65,6 +84,18 @@ class TrajectoryNarrative(BaseModel):
     discoveries_made: str = ""
     tools_and_techniques: str = ""
     result: str = ""
+
+    @field_validator(
+        "problem",
+        "obstacles_faced",
+        "discoveries_made",
+        "tools_and_techniques",
+        "result",
+        mode="before",
+    )
+    @classmethod
+    def _validate_str(cls, v: Any) -> str:
+        return _coerce_str(v)
 
 
 class JudgeTokenUsage(BaseModel):
@@ -79,13 +110,29 @@ class JudgeTokenUsage(BaseModel):
 
 class JudgeVerdict(BaseModel):
     judge_score: float = Field(ge=0.0, le=1.0)
-    passed: bool
-    summary: str
+    passed: bool = False
+    summary: str = ""
     criteria: list[CriterionScore] = Field(default_factory=list)
     trajectory_analysis: TrajectoryNarrative = Field(
         default_factory=TrajectoryNarrative
     )
     token_usage: JudgeTokenUsage = Field(default_factory=JudgeTokenUsage)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _validate_summary(cls, v: Any) -> str:
+        return _coerce_str(v)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_passed(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "passed" not in data and "judge_score" in data:
+            try:
+                data = dict(data)
+                data["passed"] = float(data["judge_score"]) >= 0.7
+            except (TypeError, ValueError):
+                pass
+        return data
 
 
 def _fetch_project_from_metadata() -> str:
@@ -97,8 +144,9 @@ def _fetch_project_from_metadata() -> str:
         return resp.read().decode("utf-8").strip()
 
 
-# Same unbounded limit as `RetryConfig.benchmark()` (max uint32).
-_SDK_API_MAX_RETRIES = 4_294_967_295
+# Bound per-request SDK retries so an internal 429/503 loop cannot sleep for
+# more than ~30s before yielding control to the outer session retry loop.
+_SDK_API_MAX_RETRIES = 6
 
 # Failures worth retrying. Some never reach an HTTP status: an HTTP/2 GOAWAY
 # ("server_shutting_down") drops the connection mid-request, and the SDK reports
@@ -121,7 +169,9 @@ def _is_transient_error(exc: BaseException) -> bool:
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if _TRANSIENT_ERROR_RE.search(str(current)):
+        if isinstance(current, TimeoutError) or _TRANSIENT_ERROR_RE.search(
+            str(current)
+        ):
             return True
         current = current.__cause__ or current.__context__
     return False
@@ -154,14 +204,16 @@ def _retry_delays(
 async def _retry_transient(
     fn: Callable[[int], Awaitable[_T]],
     max_total_wait: float,
+    attempt_timeout: float = 0.0,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     jitter: float = 0.2,
     rng: Callable[[], float] = random.random,
 ) -> tuple[_T, int]:
     """Calls `fn(attempt)` until it succeeds, retrying transient errors with backoff.
 
-    Non-transient errors are raised immediately. Transient errors are raised once
-    the total waiting time would exceed `max_total_wait` seconds.
+    Non-transient errors are raised immediately. Transient errors (including a
+    stalled attempt that exceeds `attempt_timeout` seconds) are raised once the
+    total waiting time would exceed `max_total_wait` seconds.
     Returns `(result, attempts)`.
     """
     delays = iter(_retry_delays(max_total_wait, jitter=jitter, rng=rng))
@@ -169,16 +221,22 @@ async def _retry_transient(
     while True:
         attempt += 1
         try:
-            return await fn(attempt), attempt
+            coro = fn(attempt)
+            if attempt_timeout > 0.0:
+                res = await asyncio.wait_for(coro, timeout=attempt_timeout)
+            else:
+                res = await coro
+            return res, attempt
         except Exception as exc:
             if not _is_transient_error(exc):
                 raise
             delay = next(delays, None)
             if delay is None:
                 raise
+            err_desc = str(exc) or type(exc).__name__
             print(
                 f"[Stage 3.2] Judge attempt {attempt} failed with a transient error; "
-                f"retrying in {delay:.1f}s: {exc}",
+                f"retrying in {delay:.1f}s: {err_desc}",
                 flush=True,
             )
             await sleep(delay)
@@ -192,25 +250,39 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _extract_json_verdict(text: str) -> JudgeVerdict:
-    # Try fenced ```json ... ``` blocks first (from last to first)
-    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
-    candidates = list(reversed(fenced))
+    decoder = json.JSONDecoder(strict=False)
+    start_positions: list[int] = []
+    seen_positions: set[int] = set()
 
-    # Fallback: outermost JSON object in text
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
-    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
-        candidates.append(text[first_brace : last_brace + 1])
+    # 1. Prioritize `{` immediately following ```json or ``` fences (last to first).
+    for match in reversed(
+        list(re.finditer(r"```(?:json)?\s*\{", text, flags=re.IGNORECASE))
+    ):
+        brace_pos = match.end() - 1
+        if brace_pos not in seen_positions:
+            seen_positions.add(brace_pos)
+            start_positions.append(brace_pos)
 
-    for raw in candidates:
+    # 2. Try every `{` in reverse order using a balanced JSON parser.
+    for match in reversed(list(re.finditer(r"\{", text))):
+        brace_pos = match.start()
+        if brace_pos not in seen_positions:
+            seen_positions.add(brace_pos)
+            start_positions.append(brace_pos)
+
+    last_err: Exception | None = None
+    for pos in start_positions:
         try:
-            data = json.loads(raw)
+            data, _ = decoder.raw_decode(text, pos)
             if isinstance(data, dict) and "judge_score" in data:
                 return JudgeVerdict.model_validate(data)
-        except Exception:
-            continue
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_err = exc
 
-    raise ValueError(f"Could not parse JudgeVerdict JSON from response: {text[-500:]}")
+    detail = f" (last error: {last_err})" if last_err else ""
+    raise ValueError(
+        f"Could not parse JudgeVerdict JSON from response{detail}: {text[-500:]}"
+    )
 
 
 def _resolve_instruction_path(preferred: Path) -> Path | None:
@@ -407,10 +479,11 @@ async def run_judge(
         api_retry=ModelAPIRetryConfig(
             max_retries=_SDK_API_MAX_RETRIES,
             initial_sleep_duration_ms=1000,
-            exponential_multiplier=2.0,
+            exponential_multiplier=1.5,
         )
     )
     max_retry_wait = _env_float("JUDGE_RETRY_MAX_WAIT_SEC", 180.0)
+    attempt_timeout = _env_float("JUDGE_ATTEMPT_TIMEOUT_SEC", 240.0)
 
     token_usage = JudgeTokenUsage()
     failed_attempts: list[dict[str, Any]] = []
@@ -419,7 +492,7 @@ async def run_judge(
         f"[Stage 3.2] Running Antigravity SDK Judge (user={os.environ.get('USER', 'unknown')}, "
         f"uid={os.getuid()}, model={model_name}, thinking_level={thinking_level.value}, "
         f"project={project_id}, location={location}, "
-        f"retry_max_wait={max_retry_wait:.0f}s)...",
+        f"attempt_timeout={attempt_timeout:.0f}s, retry_max_wait={max_retry_wait:.0f}s)...",
         flush=True,
     )
 
@@ -441,40 +514,52 @@ async def run_judge(
 
         steps_log: list[dict[str, Any]] = []
         final_message = ""
+
+        async def _drain_turn() -> None:
+            nonlocal final_message
+            async for step in agent.conversation.receive_steps():
+                if step.status != StepStatus.DONE:
+                    continue
+                if step.source == StepSource.USER:
+                    continue
+
+                entry: dict[str, Any] = {
+                    "step_id": len(steps_log) + 1,
+                    "source": "agent" if step.source == StepSource.MODEL else "system",
+                    "message": step.content or "",
+                }
+                if step.source == StepSource.MODEL:
+                    token_usage.n_model_steps += 1
+                    if step.thinking:
+                        entry["thinking"] = step.thinking
+                    if step.tool_calls:
+                        entry["tool_calls"] = [
+                            {
+                                "id": tc.id,
+                                "name": tc.name,
+                                "args": tc.args or {},
+                                "output": getattr(tc, "output", None),
+                            }
+                            for tc in step.tool_calls
+                        ]
+                    if step.content:
+                        final_message = step.content
+                steps_log.append(entry)
+
         try:
             async with Agent(config) as agent:
                 try:
                     await agent.conversation.send(prompt)
-                    async for step in agent.conversation.receive_steps():
-                        if step.status != StepStatus.DONE:
-                            continue
-                        if step.source == StepSource.USER:
-                            continue
-
-                        entry: dict[str, Any] = {
-                            "step_id": len(steps_log) + 1,
-                            "source": "agent"
-                            if step.source == StepSource.MODEL
-                            else "system",
-                            "message": step.content or "",
-                        }
-                        if step.source == StepSource.MODEL:
-                            token_usage.n_model_steps += 1
-                            if step.thinking:
-                                entry["thinking"] = step.thinking
-                            if step.tool_calls:
-                                entry["tool_calls"] = [
-                                    {
-                                        "id": tc.id,
-                                        "name": tc.name,
-                                        "args": tc.args or {},
-                                        "output": getattr(tc, "output", None),
-                                    }
-                                    for tc in step.tool_calls
-                                ]
-                            if step.content:
-                                final_message = step.content
-                        steps_log.append(entry)
+                    await _drain_turn()
+                    try:
+                        _extract_json_verdict(final_message)
+                    except ValueError as parse_err:
+                        await agent.conversation.send(
+                            f"Your response could not be parsed as a valid JudgeVerdict JSON object "
+                            f"({parse_err}). Please output ONLY a single valid ```json ... ``` block "
+                            f"matching the required schema with properly escaped strings."
+                        )
+                        await _drain_turn()
                 finally:
                     # Tokens spent on failed attempts are still billed: accumulate.
                     total_um = getattr(agent.conversation, "total_usage", None)
@@ -494,18 +579,21 @@ async def run_judge(
                         token_usage.total_token_count += total_um.total_token_count or 0
         except Exception as exc:
             failed_attempts.append(
-                {"attempt": attempt, "error": str(exc), "n_steps": len(steps_log)}
+                {
+                    "attempt": attempt,
+                    "error": str(exc) or type(exc).__name__,
+                    "n_steps": len(steps_log),
+                }
             )
             raise
         return final_message, steps_log
 
     (final_message, steps_log), attempts = await _retry_transient(
-        _judge_session, max_total_wait=max_retry_wait
+        _judge_session,
+        max_total_wait=max_retry_wait,
+        attempt_timeout=attempt_timeout,
     )
     token_usage.n_attempts = attempts
-
-    verdict = _extract_json_verdict(final_message)
-    verdict.token_usage = token_usage
 
     judge_trajectory_path.parent.mkdir(parents=True, exist_ok=True)
     judge_trajectory_path.write_text(
@@ -519,6 +607,9 @@ async def run_judge(
             indent=2,
         )
     )
+
+    verdict = _extract_json_verdict(final_message)
+    verdict.token_usage = token_usage
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(verdict.model_dump_json(indent=2))

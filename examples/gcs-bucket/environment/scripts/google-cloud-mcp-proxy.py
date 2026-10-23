@@ -26,6 +26,8 @@ Cloud SDK (PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/g
 
 import json
 import os
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -46,6 +48,7 @@ PROXY_URL_PREFIX = "http://google-mcp-proxy:9099/"
 METADATA_TOKEN_URL = (
     "http://metadata/computeMetadata/v1/instance/service-accounts/default/token"
 )
+METADATA_ATTR_URL_PREFIX = "http://metadata/computeMetadata/v1/instance/attributes/"
 TOKEN_REFRESH_MARGIN_SECONDS = 120
 UPSTREAM_TIMEOUT = (10, 600)  # connect, read (long SSE streams)
 HOP_BY_HOP = {
@@ -82,7 +85,31 @@ class TokenProvider:
         self._adc_creds: google.auth.credentials.Credentials | None = None
         self._agent_token: str | None = None
         self._agent_expiry = 0.0
+        self._api_keys: dict[str, str] = {}
         self._request = google.auth.transport.requests.Request()
+
+    def api_key(self, env_name: str) -> str:
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            return env_val
+        with self._lock:
+            cached = self._api_keys.get(env_name, "")
+            if cached:
+                return cached
+            try:
+                resp = requests.get(
+                    f"{METADATA_ATTR_URL_PREFIX}{env_name}",
+                    headers={"Metadata-Flavor": "Google"},
+                    timeout=5,
+                )
+                if resp.status_code == 200:
+                    val = resp.text.strip()
+                    if val:
+                        self._api_keys[env_name] = val
+                        return val
+            except requests.RequestException:
+                pass
+            return ""
 
     def adc_token(self) -> str:
         with self._lock:
@@ -234,7 +261,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         api_key = ""
         if cred_mode == "api_key":
             env_name = str(cfg.get("api_key_env", "GOOGLE_API_KEY")).strip()
-            api_key = os.environ.get(env_name, "").strip()
+            api_key = self.tokens.api_key(env_name)
 
         if api_key:
             headers["X-Goog-Api-Key"] = api_key
@@ -301,6 +328,34 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    try:
+        meta_ip = socket.gethostbyname("metadata")
+        hosts_path = Path("/etc/hosts")
+        hosts_text = (
+            hosts_path.read_text(encoding="utf-8") if hosts_path.exists() else ""
+        )
+        if meta_ip and f"{meta_ip} metadata" not in hosts_text:
+            hosts_path.write_text(
+                f"{hosts_text.rstrip()}\n{meta_ip} metadata\n", encoding="utf-8"
+            )
+    except OSError:
+        pass
+    try:
+        Path("/etc/resolv.conf").write_text(
+            "nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 127.0.0.11\noptions ndots:0\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            ["ip", "route", "replace", "unreachable", "169.254.169.254/32"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        pass
     ProxyHandler.allowed = load_allowed_servers()
     ProxyHandler.tokens = TokenProvider(os.environ.get("GOOGLE_ADC_JSON", ""))
     ProxyHandler.project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()

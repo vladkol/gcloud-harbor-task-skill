@@ -18,6 +18,7 @@ A skill and a template for building [Harbor](https://github.com/harbor-framework
 skills/create-google-cloud-task/     # the agent skill
 ├── SKILL.md                         #   entry point (workflow, checklist)
 ├── references/                      #   architecture, Google MCP, running with Harbor
+├── scripts/                         #   cloud_build_runner.py (remote Cloud Build execution + multi-trial pool)
 ├── template/                        #   copy this to start a new task
 └── examples/                        #   for agents: each example task as a patch against template/
 examples/                            # complete, runnable example tasks

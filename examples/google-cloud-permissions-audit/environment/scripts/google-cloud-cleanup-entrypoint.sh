@@ -36,10 +36,13 @@ run_cleanup() {
     exit 0
   fi
 
+  ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.cleanup_ip || true
   if ! (umask 077 && python3 /usr/local/bin/google-cloud-admin-token.py >"${TOKEN_FILE}"); then
+    rm -f /handoff/.cleanup_ip 2>/dev/null || true
     log "ERROR: could not mint an admin token; resources may be left behind."
     exit 0
   fi
+  rm -f /handoff/.cleanup_ip 2>/dev/null || true
   export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="${TOKEN_FILE}"
   GOOGLE_OAUTH_ACCESS_TOKEN="$(cat "${TOKEN_FILE}")"
   export GOOGLE_OAUTH_ACCESS_TOKEN
@@ -85,5 +88,16 @@ run_cleanup() {
 }
 
 trap run_cleanup TERM INT
+
+# Configure public DNS before blocking 169.254.169.254/32 (on GCE VMs, Docker's
+# 127.0.0.11 forwards DNS queries to 169.254.169.254:53).
+printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions ndots:0\n' >/etc/resolv.conf 2>/dev/null || true
+
+# Block direct access to the host GCE metadata server and register this container's IP
+# with the metadata sidecar.
+ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
+mkdir -p /handoff
+ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.cleanup_ip || true
+
 sleep infinity &
 wait $!

@@ -161,9 +161,25 @@ protect_artifacts_and_tfstate() {
   done
 }
 
-# Route 169.254.169.254/32 to metadata sidecar if either admin or judge stage uses metadata
+export GCE_METADATA_HOST=metadata.google.internal
+export GCE_METADATA_ROOT=metadata.google.internal
+if ! grep -qE '^169\.254\.169\.254[[:space:]]+metadata\.google\.internal' /etc/hosts 2>/dev/null; then
+  printf '169.254.169.254 metadata.google.internal\n' >>/etc/hosts 2>/dev/null || true
+fi
+for ns in 8.8.8.8 8.8.4.4; do
+  if ! grep -qE "^nameserver[[:space:]]+${ns}\$" /etc/resolv.conf 2>/dev/null; then
+    printf 'nameserver %s\n' "${ns}" >>/etc/resolv.conf 2>/dev/null || true
+  fi
+done
+
+# Block direct access to the host GCE metadata server, then route 169.254.169.254/32
+# to the metadata sidecar if either admin or judge stage uses metadata.
+ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
 META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
 if [ -n "${META_IP}" ]; then
+  if ! grep -qE "^${META_IP}[[:space:]]+metadata(\$|[[:space:]])" /etc/hosts 2>/dev/null; then
+    printf '%s metadata\n' "${META_IP}" >>/etc/hosts 2>/dev/null || true
+  fi
   ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true
 fi
 
@@ -188,6 +204,8 @@ REGION="${GOOGLE_CLOUD_REGION:-${REGION:-}}"
 
 if ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
   /usr/local/bin/setup-google-cloud-metadata-route.sh || true
+  rm -f /root/.config/gcloud/gce
+  gcloud auth print-access-token >/dev/null 2>&1 || true
   if [ -z "${PROJECT_ID}" ]; then
     PROJECT_ID="$(curl -sf -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id || true)"
   fi
@@ -201,7 +219,11 @@ if ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
     gcloud config set compute/region "${REGION}" --quiet >/dev/null 2>&1 || true
   fi
 else
-  ip route del 169.254.169.254/32 2>/dev/null || true
+  printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions ndots:0\n' >/etc/resolv.conf 2>/dev/null || true
+  ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
+  if [ -n "${META_IP}" ]; then
+    ip route replace unreachable "${META_IP}/32" 2>/dev/null || true
+  fi
 fi
 
 if [ -z "${PROJECT_ID}" ] || [ -z "${REGION}" ]; then
@@ -245,6 +267,10 @@ else
   DETERMINISTIC_SCORE="1.0"
 fi
 
+# Write preliminary rewards immediately after Stage 3.1 so deterministic_score is
+# preserved even if Stage 3.2 or Stage 3.3 is interrupted.
+write_rewards "${DETERMINISTIC_SCORE}" "1.0"
+
 # Re-assert OS-level read-only permissions in case verify.sh touched any files
 protect_artifacts_and_tfstate
 
@@ -282,6 +308,7 @@ if ! is_roles_disabled "${JUDGE_AVAILABLE_ROLES:-}"; then
     runuser -u judge -- gcloud config set compute/region "${REGION}" --quiet >/dev/null 2>&1 || true
   fi
 else
+  ip addr del 169.254.169.254/32 dev lo 2>/dev/null || true
   ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
   if [ -n "${META_IP}" ]; then
     ip route replace unreachable "${META_IP}/32" 2>/dev/null || true
@@ -291,9 +318,10 @@ fi
 JUDGE_SCORE="1.0"
 if [ "${SKIP_LLM_JUDGE:-false}" = "true" ] || is_roles_disabled "${JUDGE_AVAILABLE_ROLES:-}"; then
   echo "[Stage 3.2] LLM Judge disabled (SKIP_LLM_JUDGE=${SKIP_LLM_JUDGE:-false}, JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-}); defaulting judge_score=1.0"
+  cp -rf /judge_workspace/. /logs/verifier/ 2>/dev/null || true
 elif [ -f /tests/rubric.md ]; then
   echo "=== [Stage 3.2] Running Antigravity SDK LLM-as-a-Judge (as unprivileged user 'judge') ==="
-  if runuser -u judge -- env \
+  if timeout --kill-after=15s "${JUDGE_TIMEOUT_SEC:-420}s" runuser -u judge -- env \
       HOME=/home/judge \
       USER=judge \
       LOGNAME=judge \
@@ -304,6 +332,7 @@ elif [ -f /tests/rubric.md ]; then
       GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}" \
       JUDGE_MODEL="${JUDGE_MODEL:-gemini-3.8-flash}" \
       JUDGE_THINKING_LEVEL="${JUDGE_THINKING_LEVEL:-low}" \
+      JUDGE_ATTEMPT_TIMEOUT_SEC="${JUDGE_ATTEMPT_TIMEOUT_SEC:-240}" \
       JUDGE_RETRY_MAX_WAIT_SEC="${JUDGE_RETRY_MAX_WAIT_SEC:-180}" \
       /opt/judge-venv/bin/python /tests/resources/judge.py \
         --rubric /tests/rubric.md \
@@ -328,12 +357,18 @@ else
   echo "[Stage 3.2] No /tests/rubric.md found; defaulting judge_score=1.0"
 fi
 
+# Persist rewards immediately after Stage 3.1 + Stage 3.2 so they are recorded even if Stage 3.3 cleanup times out
+write_rewards "${DETERMINISTIC_SCORE}" "${JUDGE_SCORE}"
+
 # ==============================================================================
 # Stage 3.3 Cleanup (Third): Unlock Admin Metadata Mode + Run /tests/verify.sh --cleanup
 # ==============================================================================
 if [ -n "${META_IP}" ]; then
   ip route del unreachable "${META_IP}/32" 2>/dev/null || true
   ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true
+fi
+if ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
+  /usr/local/bin/setup-google-cloud-metadata-route.sh || true
 fi
 curl -sf -X POST \
   -H "Metadata-Flavor: Google" \
@@ -342,6 +377,7 @@ curl -sf -X POST \
 unset judge_lock_secret
 
 if is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
+  ip addr del 169.254.169.254/32 dev lo 2>/dev/null || true
   ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
   if [ -n "${META_IP}" ]; then
     ip route replace unreachable "${META_IP}/32" 2>/dev/null || true

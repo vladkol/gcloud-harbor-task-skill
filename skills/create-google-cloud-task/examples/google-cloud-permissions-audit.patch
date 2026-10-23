@@ -761,8 +761,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +print("[solve] Wrote /workspace/stage2_audit.json:", json.dumps(stage2_audit, indent=2))
 +PYEOF
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-15 15:31:29
-+++ b/task.toml	2026-10-15 15:31:34
+--- a/task.toml	2026-10-22 15:07:18
++++ b/task.toml	2026-10-22 15:08:12
 @@ -10,15 +10,15 @@
  author_name = "Harbor Team"
  author_email = "team@harborframework.com"

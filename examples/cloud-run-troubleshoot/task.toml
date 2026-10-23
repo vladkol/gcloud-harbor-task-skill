@@ -3,7 +3,7 @@ version = "1.0"
 artifacts = [
     "/logs/agent",
     "/workspace",
-    { source = "/handoff", service = "metadata", exclude = [".provision_done", ".provision_rc", ".provision_ip"] },
+    { source = "/handoff", service = "metadata", exclude = [".provision_done", ".provision_rc", ".provision_ip", ".terraform"] },
 ]
 
 [metadata]
@@ -40,9 +40,9 @@ HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
 AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
 
 [environment.healthcheck]
-command = "test -f /tmp/.google_cloud_task_ready"
-start_period_sec = 90.0
+command = "while [ ! -f /tmp/.google_cloud_task_ready ]; do [ ! -f /agent_handoff/.provision_done ] || [ \"$(cat /agent_handoff/.provision_rc 2>/dev/null || echo 1)\" = \"0\" ] || exit 1; sleep 1; done"
+start_period_sec = 10.0
 start_interval_sec = 2.0
-interval_sec = 3.0
-timeout_sec = 10.0
-retries = 120
+interval_sec = 2.0
+timeout_sec = 600.0
+retries = 3

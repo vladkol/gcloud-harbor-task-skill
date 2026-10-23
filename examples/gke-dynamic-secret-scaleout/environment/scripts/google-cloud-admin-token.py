@@ -1,28 +1,51 @@
 #!/usr/bin/env python3
 """Print an admin access token for the shutdown-cleanup container.
 
-Reads the host ADC from GOOGLE_ADC_JSON, impersonates the runner service account if
-GOOGLE_TASK_RUNNER_SA is set (see task_identity.py; the metadata sidecar bootstraps it), and,
-unless ADMIN_AVAILABLE_ROLES is empty, downscopes it to those roles on GOOGLE_CLOUD_PROJECT
-(same Credential Access Boundary as the metadata sidecar uses for Stage 1). Uses the
-google-auth copy bundled with the Cloud SDK
-(PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task).
+Requests a downscoped ADMIN_AVAILABLE_ROLES token from the `metadata` sidecar (which
+recognizes this container's registered `.cleanup_ip`), falling back to GOOGLE_ADC_JSON if
+explicitly set and the sidecar is already unreachable. Never accesses the host GCE metadata
+server directly.
 """
 
+import json
 import os
 import sys
+import urllib.request
 
 import task_identity
 from google.auth import downscoped
 from google.auth.transport.requests import Request
 
+METADATA_TOKEN_URL = (
+    "http://metadata/computeMetadata/v1/instance/service-accounts/default/token"
+)
+
+
+def _fetch_from_sidecar() -> str:
+    req = urllib.request.Request(
+        METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+        token = payload.get("access_token")
+        if isinstance(token, str) and token:
+            return token
+    raise RuntimeError("metadata sidecar returned no access_token")
+
 
 def main() -> int:
-    adc_json = os.environ.get("GOOGLE_ADC_JSON", "").strip()
-    project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
-    if not adc_json or not project_id:
-        print("GOOGLE_ADC_JSON and GOOGLE_CLOUD_PROJECT are required", file=sys.stderr)
-        return 1
+    try:
+        print(_fetch_from_sidecar())
+        return 0
+    except Exception as sidecar_exc:  # noqa: BLE001
+        adc_json = os.environ.get("GOOGLE_ADC_JSON", "").strip()
+        project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+        if not adc_json or not project_id:
+            print(
+                f"Failed to fetch cleanup admin token from metadata sidecar: {sidecar_exc}",
+                file=sys.stderr,
+            )
+            return 1
 
     source_creds, _, _ = task_identity.trial_credentials(
         adc_json, project_id, os.environ.get("GOOGLE_TASK_RUNNER_SA", "")

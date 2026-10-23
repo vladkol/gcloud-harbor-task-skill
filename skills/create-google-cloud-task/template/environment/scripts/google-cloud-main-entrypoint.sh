@@ -6,7 +6,9 @@ set -euo pipefail
 # Provisioning-only tooling must not be available to the agent.
 rm -rf /usr/local/bin/google-cloud-provision-entrypoint.sh /usr/local/bin/terraform /opt/terraform-plugins 2>/dev/null || true
 
-# Block the container host gateway (Podman/Docker host services).
+# Block the container host gateway (Podman/Docker host services) and direct access
+# to the host GCE metadata server before Stage 1 completes.
+ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
 HOST_GW_IP="$(getent ahostsv4 host.containers.internal | awk 'NR==1 {print $1}' || true)"
 if [ -n "${HOST_GW_IP}" ]; then
   ip route replace unreachable "${HOST_GW_IP}/32" 2>/dev/null || true
@@ -39,6 +41,11 @@ fi
 case "${AGENT_AVAILABLE_ROLES:-}" in
   none | NONE | disabled | DISABLED | false | FALSE | off | OFF)
     META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
+    PROXY_IP="$(getent ahostsv4 google-mcp-proxy | awk 'NR==1 {print $1}' || true)"
+    if [ -n "${PROXY_IP}" ] && ! grep -qE "^${PROXY_IP}[[:space:]]+google-mcp-proxy(\$|[[:space:]])" /etc/hosts 2>/dev/null; then
+      printf '%s google-mcp-proxy\n' "${PROXY_IP}" >>/etc/hosts 2>/dev/null || true
+    fi
+    printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions ndots:0\n' >/etc/resolv.conf 2>/dev/null || true
     ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
     if [ -n "${META_IP}" ]; then
       ip route replace unreachable "${META_IP}/32" 2>/dev/null || true
@@ -55,48 +62,67 @@ case "${AGENT_AVAILABLE_ROLES:-}" in
     ;;
 esac
 
-install_plugin_or_skills_dir() {
-  local target_dir="$1" skill_root
-  [ -d "${target_dir}" ] || return 0
-  if [ -d "${target_dir}/skills" ]; then
-    skill_root="${target_dir}/skills"
-  else
-    skill_root="${target_dir}"
-  fi
-  for d in "${skill_root}"/*/; do
-    if [ -f "${d}SKILL.md" ]; then
-      cp -R "${d%/}" /etc/google-cloud-task/skills/
-    elif [ -d "${d}skills" ]; then
-      for sd in "${d}skills"/*/; do
-        [ -f "${sd}SKILL.md" ] && cp -R "${sd%/}" /etc/google-cloud-task/skills/
-      done
+install_antigravity_plugin_dir() {
+  local pdir="${1%/}" plugin_name
+  [ -f "${pdir}/plugin.json" ] || return 0
+  plugin_name="$(jq -r '.name // empty' "${pdir}/plugin.json" 2>/dev/null || true)"
+  [ -n "${plugin_name}" ] || plugin_name="$(basename "${pdir}")"
+
+  for base_dir in /root/.gemini/antigravity-cli/plugins /root/.gemini/config/plugins /workspace/.agents/plugins; do
+    mkdir -p "${base_dir}"
+    rm -rf "${base_dir:?}/${plugin_name}"
+    cp -R "${pdir}" "${base_dir}/${plugin_name}"
+  done
+
+  for cfg_dir in /root/.gemini/config /root/.gemini/antigravity-cli; do
+    mkdir -p "${cfg_dir}"
+    if [ -f "${cfg_dir}/config.json" ]; then
+      jq --arg n "${plugin_name}" '.plugins[$n].enabled = true' "${cfg_dir}/config.json" >"${cfg_dir}/config.json.tmp" &&
+        mv "${cfg_dir}/config.json.tmp" "${cfg_dir}/config.json"
     else
-      for pd in "${d}"*/; do
-        if [ -f "${pd}SKILL.md" ]; then
-          cp -R "${pd%/}" /etc/google-cloud-task/skills/
-        elif [ -d "${pd}skills" ]; then
-          for sd in "${pd}skills"/*/; do
-            [ -f "${sd}SKILL.md" ] && cp -R "${sd%/}" /etc/google-cloud-task/skills/
-          done
-        fi
-      done
+      jq -n --arg n "${plugin_name}" '{plugins: {($n): {enabled: true}}}' >"${cfg_dir}/config.json"
+    fi
+    if [ -f "${cfg_dir}/import_manifest.json" ]; then
+      jq --arg p "plugins/${plugin_name}" '.imported_paths = ((.imported_paths // []) + [$p] | unique)' "${cfg_dir}/import_manifest.json" >"${cfg_dir}/import_manifest.json.tmp" &&
+        mv "${cfg_dir}/import_manifest.json.tmp" "${cfg_dir}/import_manifest.json"
+    else
+      jq -n --arg p "plugins/${plugin_name}" '{version: 1, imported_paths: [$p]}' >"${cfg_dir}/import_manifest.json"
     fi
   done
-  if [ -f "${skill_root}/SKILL.md" ]; then
-    cp -R "${skill_root}" /etc/google-cloud-task/skills/
-  fi
-  for rules_dir in "${target_dir}/rules" "${target_dir}"/*/rules "${target_dir}"/*/*/rules; do
-    if [ -d "${rules_dir}" ]; then
-      mkdir -p /root/.gemini/config/rules /root/.claude /root/.codex /root/.agents/rules
-      cp -f "${rules_dir}/"*.md /root/.gemini/config/rules/ 2>/dev/null || true
-      cp -f "${rules_dir}/"*.md /root/.agents/rules/ 2>/dev/null || true
-      for rf in "${rules_dir}/"*.md; do
-        [ -f "${rf}" ] || continue
-        awk 'NR==1 && /^---$/ {in_fm=1; next} in_fm && /^---$/ {in_fm=0; next} !in_fm {print}' "${rf}" >>/root/.claude/CLAUDE.md
-        awk 'NR==1 && /^---$/ {in_fm=1; next} in_fm && /^---$/ {in_fm=0; next} !in_fm {print}' "${rf}" >>/root/.codex/AGENTS.md
-      done
+}
+
+install_plugin_or_skills_dir() {
+  local target_dir="${1%/}" pjson skill_md sdir sname rules_dir rf
+  [ -d "${target_dir}" ] || return 0
+
+  while IFS= read -r pjson; do
+    [ -n "${pjson}" ] || continue
+    install_antigravity_plugin_dir "$(dirname "${pjson}")"
+  done < <(find "${target_dir}" -type f -name "plugin.json" 2>/dev/null | sort)
+
+  while IFS= read -r skill_md; do
+    [ -n "${skill_md}" ] || continue
+    sdir="$(dirname "${skill_md}")"
+    sname="$(basename "${sdir}")"
+    if [ "${sname}" = "task_skills" ] || [ "${sname}" = "skills" ] || [ "${sname}" = "host_plugin" ]; then
+      sname="$(awk '/^name:[[:space:]]*/ {sub(/^name:[[:space:]]*/, ""); gsub(/["'\''[:space:]]/, ""); print; exit}' "${skill_md}" 2>/dev/null || true)"
+      [ -n "${sname}" ] || sname="custom-skill"
     fi
-  done
+    rm -rf "/etc/google-cloud-task/skills/${sname:?}"
+    cp -R "${sdir}" "/etc/google-cloud-task/skills/${sname}"
+  done < <(find "${target_dir}" -type f -name "SKILL.md" 2>/dev/null | sort)
+
+  while IFS= read -r rules_dir; do
+    [ -n "${rules_dir}" ] || continue
+    mkdir -p /root/.gemini/config/rules /root/.claude /root/.codex /root/.agents/rules
+    cp -f "${rules_dir}/"*.md /root/.gemini/config/rules/ 2>/dev/null || true
+    cp -f "${rules_dir}/"*.md /root/.agents/rules/ 2>/dev/null || true
+    for rf in "${rules_dir}/"*.md; do
+      [ -f "${rf}" ] || continue
+      awk 'NR==1 && /^---$/ {in_fm=1; next} in_fm && /^---$/ {in_fm=0; next} !in_fm {print}' "${rf}" >>/root/.claude/CLAUDE.md
+      awk 'NR==1 && /^---$/ {in_fm=1; next} in_fm && /^---$/ {in_fm=0; next} !in_fm {print}' "${rf}" >>/root/.codex/AGENTS.md
+    done
+  done < <(find "${target_dir}" -type d -name "rules" 2>/dev/null | sort)
 }
 
 if [ -d /agent_handoff/task_skills ]; then

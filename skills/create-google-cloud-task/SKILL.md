@@ -11,16 +11,17 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
 - `harbor-task-creator`: general task anatomy (`task.toml`, `instruction.md`, tests, reward files, solutions).
 - `harbor-cli`: `harbor run`, `harbor view`, inspecting jobs and trials.
 
-**Reference docs** (read when you need the details):
+**Reference docs & scripts** (read when you need the details):
 - [`references/architecture.md`](./references/architecture.md): containers, credentials, every stage, cleanup, Harbor lifecycle, security limits.
 - [`references/google-mcp.md`](./references/google-mcp.md): Google remote MCP servers via the `google-mcp-proxy`, and how to turn them on.
-- [`references/running-with-harbor.md`](./references/running-with-harbor.md): prerequisites, environment variables, `docker`/`podman`, troubleshooting.
+- [`references/running-with-harbor.md`](./references/running-with-harbor.md): prerequisites, environment variables, `docker`/`podman`, running in Google Cloud Build, troubleshooting.
+- [`scripts/cloud_build_runner.py`](./scripts/cloud_build_runner.py): zero-dependency CLI script to bootstrap a Harbor worker project and run single or multi-trial Harbor tasks in Google Cloud Build across a pool of disposable sandbox projects.
 
 ## Architecture in one screen
 
 | Service | Role | Holds credentials? |
 |---|---|---|
-| `metadata` | GCE metadata-server emulator; serves **downscoped** tokens (Credential Access Boundary) per stage, for the host ADC or, with `GOOGLE_TASK_RUNNER_SA`, a project-local runner service account impersonated from it | yes (`GOOGLE_ADC_JSON`) |
+| `metadata` | GCE metadata-server emulator; serves **downscoped** tokens (Credential Access Boundary) per stage, for a project-local runner service account (`GOOGLE_TASK_RUNNER_SA=auto` by default, or the host ADC with `GOOGLE_TASK_RUNNER_SA=none`) | yes (`GOOGLE_ADC_JSON`) |
 | `provision` | **Stage 1**: runs `provision/provision.sh` with `ADMIN_AVAILABLE_ROLES` | no (tokens from `metadata`) |
 | `main` | **Stage 2**: the agent's container, with `AGENT_AVAILABLE_ROLES` only | no |
 | `google-mcp-proxy` | Optional Google remote MCP servers; injects tokens so the agent never sees them | yes |
@@ -60,7 +61,8 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
    - **Task-local skills/plugins (optional):** place any task-specific skill or plugin directories under `provision/skills/` or `provision/plugins/`; Stage 1 hands them off into `skills_dir` (`/etc/google-cloud-task/skills`) so Harbor registers them with the agent.
    - **Handoff:** write what the agent may know to `RESOURCES_FILE` and `AGENT_ENV_FILE`, and nothing else.
 4. **`instruction.md`**:
-   - State the goal, the required end state, the constraints (least privilege, no `allUsers`, …), and any files the agent must write to `/workspace/`.
+   - Write it like a realistic user problem report—**never give away any part of the solution, vulnerability mechanism, or investigation recipe** unless the task author explicitly asks for it (see [How to write instructions](#how-to-write-instructions)).
+   - State the problem, important starting data points/resources, requirements and restrictions, and expected deliverables (such as files in `/workspace/`).
    - Never mention the metadata server or other credential plumbing, and don't leak verifier details.
 5. **`tests/verify.sh`**:
    - With no arguments it is Stage 3.1: exit 0 or 1, using `gcloud` with admin roles. Use `find_workspace_file` to look in both `/workspace` and `/logs/artifacts/workspace`.
@@ -103,21 +105,25 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
 
    # Optional: required if running antigravity-cli with Gemini in Agent Platform
    export AGY_ADC_AUTH=true
-   # Optional: run every trial as a project-local service account (harbor-task-runner@<project>).
-   # Needed for SSH / OS Login tasks when your ADC user is outside the project's organization.
+   # Optional: defaults to `auto` (impersonates `harbor-task-runner@<project>`).
+   # Set to `<email>` for a custom runner SA, or `none` to use the host ADC directly.
    export GOOGLE_TASK_RUNNER_SA=auto
    ```
 
 ## How to write instructions
 
-As stated in Harbor's own [task creation skill](https://github.com/harbor-framework/harbor/blob/main/skills/create-task/SKILL.md#step-2-write-instructionmd):
+This is the prompt the agent receives. It must read like a **realistic user issue or engineering request**—never like a quiz, test prompt, or guided walkthrough that hands out clues ("I'm testing you, here is a quiz, and here are some hints").
 
-This is the prompt the agent receives. Help the user write it clearly:
-
-- **State the goal concretely** — what file to create, what behavior to produce
-- **Specify expected outputs** — paths, formats, content
-- **Include constraints** — language, tools, approach
-- **Don't leak the tests or provision steps** — describe what "done" looks like, not how you'll check it
+- **Never give away any part of the solution or investigation path** unless the task author explicitly asks for it:
+  - For troubleshooting, incident-response, or security tasks, state only what the user actually observed (for example, "we were informed that confidential partner data was leaked externally; we don't know how it happened or who is responsible").
+  - Do **not** name the vulnerable routines, tables, columns, log streams, correlation keys (such as `tx_id` or `job_id`), `INFORMATION_SCHEMA` views, `gcloud` filter syntax, or attack mechanisms (such as SQL injection, parameter binding, RLS backdoors, or multi-stage cover-ups) in `instruction.md`. The agent must discover those by investigating the environment.
+  - When stating a compliance or operational restriction (for example, not inspecting logs or transaction history prior to `$INCIDENT_WINDOW_START_UTC`), phrase it as a high-level policy rule rather than telling the agent which tables, views, or CLI commands to run.
+- **What to include** (the exact heading structure is flexible—existing task layouts are fine—as long as it never gives away too much):
+  - **The problem / goal** — what the user wants built, fixed, or investigated.
+  - **Important data points** — initial entry points and environment variables (`$GOOGLE_CLOUD_PROJECT`, `$GOOGLE_CLOUD_REGION`, `$RESOURCE_SUFFIX`, `$SERVICE_URL`, `$BQ_DATASET`, `/workspace/resources.txt`, etc.).
+  - **Requirements and restrictions** — operational constraints (such as not disrupting a live service, least privilege, or time-window compliance restrictions).
+  - **Expected deliverables** — concrete outputs, paths, and high-level topics to cover in `/workspace/` files.
+- **Don't leak the tests or provision steps** — describe what "done" looks like, not how you'll check it.
 
 Example:
 ```markdown
@@ -152,5 +158,5 @@ These constraints apply unless the user asked to do it differently:
 - [ ] Every resource name contains `RESOURCE_SUFFIX`; gcloud-provisioned resources have a `provision/cleanup.sh`.
 - [ ] `AGENT_AVAILABLE_ROLES` is least privilege; `IDENTITY_ENDPOINT_ENABLED` is only on if needed; `skills_dir`, `GOOGLE_MCP_SERVERS`, `GOOGLE_CLOUD_DEVELOPER_PLUGIN`, `HARBOR_MORE_INSTRUCTIONS`, and `AGENT_GEMINI_PLATFORM_INFERENCE` are kept in `task.toml`.
 - [ ] The oracle run gives `reward = 1.0`, and the project has no leftover resources afterwards.
-- [ ] `instruction.md` mentions no credential plumbing and no verifier internals.
+- [ ] `instruction.md` reads like a realistic user issue, gives away no clues or parts of the solution, and mentions no credential plumbing or verifier internals.
 - [ ] The task's `README.md` and your response to the user include the required environment variables (`GOOGLE_ADC_JSON`, `GOOGLE_CLOUD_PROJECT=my-sandbox-project`, `GOOGLE_CLOUD_REGION=my-region`) and optional `AGY_ADC_AUTH=true`, noting that the first three are required.

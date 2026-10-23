@@ -12,15 +12,17 @@ export RESOURCES_FILE=/handoff/resources.txt
 export AGENT_ENV_FILE=/handoff/agent_env.sh
 export TF_STATE_DIR=/handoff/tfstate
 export TF_PLUGIN_DIR=/opt/terraform-plugins
+export TF_DATA_DIR=/tmp/tfdata
 RESOURCE_SUFFIX="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 export RESOURCE_SUFFIX
 
-LOG=/tmp/provision.log
-mkdir -p "${HANDOFF_DIR}" "${AGENT_HANDOFF_DIR}"
+LOG=/handoff/provision.log
+mkdir -p "${HANDOFF_DIR}" "${AGENT_HANDOFF_DIR}" "${TF_DATA_DIR}"
 # The metadata sidecar serves admin tokens only to this container's IP (until .provision_done).
 ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.provision_ip || true
 : >"${RESOURCES_FILE}"
 : >"${LOG}"
+chmod 0644 "${LOG}"
 
 log() { echo "[provision] $*" | tee -a "${LOG}" >&2; }
 
@@ -37,8 +39,7 @@ finish() {
     rm -rf "${TF_STATE_DIR}/.terraform"
     chmod -R 0700 "${TF_STATE_DIR}"
   fi
-  cp -f "${LOG}" /handoff/provision.log
-  chmod 0644 /handoff/provision.log
+  chmod 0644 /handoff/provision.log 2>/dev/null || true
   chmod 0644 "${RESOURCES_FILE}" "${AGENT_ENV_FILE}" 2>/dev/null || true
   cp -f "${RESOURCES_FILE}" "${AGENT_HANDOFF_DIR}/resources.txt" 2>/dev/null || true
   cp -f "${AGENT_ENV_FILE}" "${AGENT_HANDOFF_DIR}/agent_env.sh" 2>/dev/null || true
@@ -52,6 +53,9 @@ finish() {
   exit "${rc}"
 }
 
+# Block direct access to the host GCE metadata server until routed to the sidecar.
+ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
+
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}"
 REGION="${GOOGLE_CLOUD_REGION:-}"
 if [ -z "${PROJECT_ID}" ] || [ -z "${REGION}" ]; then
@@ -59,19 +63,36 @@ if [ -z "${PROJECT_ID}" ] || [ -z "${REGION}" ]; then
   finish 1
 fi
 
+export GCE_METADATA_HOST=metadata.google.internal
+export GCE_METADATA_ROOT=metadata.google.internal
+
 if ! is_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
-  /usr/local/bin/setup-google-cloud-metadata-route.sh
+  if ! /usr/local/bin/setup-google-cloud-metadata-route.sh >>"${LOG}" 2>&1; then
+    log "ERROR: metadata sidecar did not become ready."
+    finish 1
+  fi
+  rm -f /root/.config/gcloud/gce
+  gcloud auth print-access-token >/dev/null
+else
+  META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
+  printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions ndots:0\n' >/etc/resolv.conf 2>/dev/null || true
+  if [ -n "${META_IP}" ]; then
+    ip route replace unreachable "${META_IP}/32" 2>/dev/null || true
+  fi
 fi
 
 export GOOGLE_CLOUD_PROJECT="${PROJECT_ID}"
 export GCLOUD_PROJECT="${PROJECT_ID}"
+export CLOUDSDK_BILLING_QUOTA_PROJECT="${PROJECT_ID}"
 export GOOGLE_CLOUD_REGION="${REGION}"
 export REGION="${REGION}"
 export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}"
 export TF_VAR_project_id="${PROJECT_ID}"
 export TF_VAR_region="${REGION}"
 export TF_VAR_resource_suffix="${RESOURCE_SUFFIX}"
+gcloud config set core/disable_prompts true --quiet >/dev/null 2>&1 || true
 gcloud config set project "${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
+gcloud config set billing/quota_project "${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
 gcloud config set compute/region "${REGION}" --quiet >/dev/null 2>&1 || true
 
 cat <<EOF >/handoff/provision_env.sh
@@ -107,7 +128,7 @@ for local_dir in /provision/skills /provision/plugins; do
     cp -R "${local_dir}/." "${AGENT_HANDOFF_DIR}/task_skills/"
   fi
 done
-if [ -d /host_plugin ] && { [ -d /host_plugin/plugins ] || [ -d /host_plugin/skills ] || [ -f /host_plugin/plugin.json ] || [ -f /host_plugin/SKILL.md ]; }; then
+if [ -d /host_plugin ] && [ ! /host_plugin -ef /provision ] && find /host_plugin \( -name "plugin.json" -o -name "SKILL.md" \) -print -quit 2>/dev/null | grep -q .; then
   mkdir -p "${AGENT_HANDOFF_DIR}/task_skills"
   cp -R /host_plugin/. "${AGENT_HANDOFF_DIR}/task_skills/"
 fi

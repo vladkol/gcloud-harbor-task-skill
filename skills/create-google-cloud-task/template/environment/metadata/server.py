@@ -31,6 +31,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -76,6 +77,7 @@ HANDOFF_DIR = Path(os.environ.get("HANDOFF_DIR", "/handoff"))
 PROVISION_DONE_FILE = HANDOFF_DIR / ".provision_done"
 RESOURCES_TXT_FILE = HANDOFF_DIR / "resources.txt"
 AGENT_ENV_FILE = HANDOFF_DIR / "agent_env.sh"
+DNS_UPSTREAMS = (("8.8.8.8", 53), ("8.8.4.4", 53))
 
 
 def _parse_roles(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -93,18 +95,117 @@ def _with_inference_role(roles: tuple[str, ...], enabled: bool) -> tuple[str, ..
     return (*roles, GEMINI_PLATFORM_INFERENCE_ROLE)
 
 
-def _ensure_metadata_ip_alias() -> None:
-    """Bind 169.254.169.254/32 to eth0/lo when CAP_NET_ADMIN is present."""
-    for dev in ("eth0", "lo"):
+def _ensure_public_dns_resolv_conf() -> None:
+    """Ensure /etc/resolv.conf uses public DNS so binding 169.254.169.254/32 never breaks DNS on GCE."""
+    resolv = Path("/etc/resolv.conf")
+    try:
+        resolv.write_text(
+            "nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions ndots:0\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _start_dns_forwarder(bind_host: str = "0.0.0.0", port: int = 53) -> None:
+    """Forward UDP/TCP port 53 to public DNS so 169.254.169.254:53 works on GCE/Cloud Build."""
+    try:
+        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        udp_sock.bind((bind_host, port))
+    except OSError:
+        return
+
+    def _handle_udp(data: bytes, addr: tuple[str, int]) -> None:
+        for upstream in DNS_UPSTREAMS:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.settimeout(3.0)
+                    s.sendto(data, upstream)
+                    resp, _ = s.recvfrom(4096)
+                udp_sock.sendto(resp, addr)
+                return
+            except OSError:
+                continue
+
+    def _udp_loop() -> None:
+        while True:
+            try:
+                data, addr = udp_sock.recvfrom(4096)
+                threading.Thread(
+                    target=_handle_udp, args=(data, addr), daemon=True
+                ).start()
+            except OSError:
+                break
+
+    threading.Thread(target=_udp_loop, daemon=True).start()
+
+    try:
+        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tcp_sock.bind((bind_host, port))
+        tcp_sock.listen(64)
+    except OSError:
+        return
+
+    def _pipe(src: socket.socket, dst: socket.socket) -> None:
         try:
-            subprocess.run(
-                ["ip", "addr", "add", "169.254.169.254/32", "dev", dev],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except FileNotFoundError:
-            break
+            while True:
+                buf = src.recv(16384)
+                if not buf:
+                    break
+                dst.sendall(buf)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def _handle_tcp(client: socket.socket) -> None:
+        for upstream in DNS_UPSTREAMS:
+            try:
+                remote = socket.create_connection(upstream, timeout=4.0)
+                threading.Thread(
+                    target=_pipe, args=(client, remote), daemon=True
+                ).start()
+                threading.Thread(
+                    target=_pipe, args=(remote, client), daemon=True
+                ).start()
+                return
+            except OSError:
+                continue
+        try:
+            client.close()
+        except OSError:
+            pass
+
+    def _tcp_loop() -> None:
+        while True:
+            try:
+                client, _ = tcp_sock.accept()
+                threading.Thread(
+                    target=_handle_tcp, args=(client,), daemon=True
+                ).start()
+            except OSError:
+                break
+
+    threading.Thread(target=_tcp_loop, daemon=True).start()
+
+
+def _ensure_metadata_ip_alias() -> None:
+    """Bind 169.254.169.254/32 to lo so the container answers metadata requests routed to it."""
+    try:
+        subprocess.run(
+            ["ip", "addr", "add", "169.254.169.254/32", "dev", "lo"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        pass
 
 
 class IdentityTokensDisabledError(Exception):
@@ -188,8 +289,6 @@ class MultiStageTokenBroker:
         allow_identity_token: bool = False,
         runner_setting: str = "",
     ) -> None:
-        if not adc_json:
-            raise ValueError("GOOGLE_ADC_JSON environment variable is required.")
         if not project_id:
             raise ValueError("GOOGLE_CLOUD_PROJECT environment variable is required.")
         if not region:
@@ -205,12 +304,15 @@ class MultiStageTokenBroker:
         self._mode = initial_mode  # "auto", "agent", "judge", "admin"
         self._allow_identity_token = allow_identity_token
         self._judge_unlock_secret: str | None = None
+        self._admin_roles = admin_roles
+        self._cleanup_ips: set[str] = set()
 
         self._http = urllib3.PoolManager()
         self._request = Request(self._http)
 
-        # Root credentials for every stage: the host ADC, or the runner service account
-        # impersonated from it (GOOGLE_TASK_RUNNER_SA; "auto" creates and grants it first).
+        # Root credentials for every stage: the host ADC (from GOOGLE_ADC_JSON or the host GCE
+        # metadata server), or the runner service account impersonated from it
+        # (GOOGLE_TASK_RUNNER_SA; "auto" creates and grants it first).
         self._source_creds, cred_info, self._runner_email = (
             task_identity.trial_credentials(
                 adc_json, project_id, runner_setting, bootstrap=True
@@ -259,10 +361,28 @@ class MultiStageTokenBroker:
                 pass
         return False
 
+    def _is_cleanup_client(self, client_ip: str) -> bool:
+        if not client_ip or client_ip == "127.0.0.1":
+            return False
+        cleanup_ip_file = HANDOFF_DIR / ".cleanup_ip"
+        if cleanup_ip_file.exists():
+            try:
+                ips = {
+                    line.strip()
+                    for line in cleanup_ip_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                }
+                if ips:
+                    self._cleanup_ips.update(ips)
+                    cleanup_ip_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return client_ip in self._cleanup_ips
+
     def is_current_stage_disabled(self, client_ip: str = "") -> bool:
         mode = self.effective_mode(client_ip=client_ip)
-        if mode == "admin":
-            return not self._admin_set.roles
+        if mode in ("admin", "cleanup"):
+            return not self._admin_roles
         if mode == "judge":
             return not self._judge_set.roles
         return not self._agent_set.roles
@@ -332,6 +452,8 @@ class MultiStageTokenBroker:
 
     def effective_mode(self, client_ip: str = "") -> str:
         with self._mode_lock:
+            if self._is_cleanup_client(client_ip):
+                return "cleanup"
             if self._mode == "auto":
                 # Once `.provision_done` exists, permanently lock to `agent` mode
                 # and wipe admin/judge credentials from memory in the agent stack.
@@ -382,6 +504,11 @@ class MultiStageTokenBroker:
 
     def get_token_payload(self, client_ip: str = "") -> dict[str, object]:
         mode = self.effective_mode(client_ip=client_ip)
+        if mode == "cleanup":
+            cleanup_set = ScopedCredentialSet(
+                self._source_creds, self.project_id, self._admin_roles, self._request
+            )
+            return cleanup_set.get_token_payload()
         if mode == "admin":
             return self._admin_set.get_token_payload()
         if mode == "judge":
@@ -633,7 +760,8 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
-    _ensure_metadata_ip_alias()
+    _ensure_public_dns_resolv_conf()
+    _start_dns_forwarder()
 
     adc_json = os.environ.get("GOOGLE_ADC_JSON", "")
     project_id = (
@@ -674,6 +802,8 @@ def main() -> None:
         runner_setting=os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
     )
     MetadataHandler.broker = broker
+
+    _ensure_metadata_ip_alias()
 
     port = int(os.environ.get("PORT", "80"))
     server = ThreadingHTTPServer(("0.0.0.0", port), MetadataHandler)

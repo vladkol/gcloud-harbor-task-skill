@@ -17,7 +17,7 @@ services:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
-      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-auto}
       - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
       - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
       # Model inference for the agent's own token (Gemini Enterprise Agent Platform / Vertex AI).
@@ -88,10 +88,12 @@ services:
     build:
       context: ${CONTEXT_DIR}
     pull_policy: build
+    cap_add:
+      - NET_ADMIN
     environment:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
-      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-auto}
       - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
       - PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task
       - PYTHONUNBUFFERED=1
@@ -104,10 +106,12 @@ services:
     build:
       context: ${CONTEXT_DIR}
     pull_policy: build
+    cap_add:
+      - NET_ADMIN
     environment:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
-      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-}
+      - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-auto}
       - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
     # Stopped before `main` on environment-wide stops (see google-cloud-cleanup-entrypoint.sh).
     depends_on:
