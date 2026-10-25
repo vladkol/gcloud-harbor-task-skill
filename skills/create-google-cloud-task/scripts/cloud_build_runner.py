@@ -10,7 +10,7 @@ Features:
      - write access on the jobs bucket (`roles/storage.objectAdmin`, `roles/storage.legacyBucketReader`),
      - `roles/editor` + `roles/iam.securityAdmin` on all `--sandbox-project` projects,
      - `roles/iam.serviceAccountTokenCreator` + `roles/iam.serviceAccountUser` granted to the current user.
-- Stages task directories, local plugins (`GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH`), local `--skill` folders,
+- Stages task directories, local `--plugin` folders (job-level agent plugins), local `--skill` folders,
   and `--mcp-config` files into content-addressed tarballs in `gs://<bucket>/staging/<sha256>.tar.gz`.
 - Schedules one Cloud Build build per trial, rotating across the `--sandbox-project` pool (up to N sandbox
   projects in parallel), polling build status at most once every 30 seconds without streaming build logs.
@@ -71,6 +71,10 @@ SANDBOX_PROJECT_APIS = (
     "sts.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "serviceusage.googleapis.com",
+    "apikeys.googleapis.com",
+    "developerknowledge.googleapis.com",
+    "policytroubleshooter.googleapis.com",
+    "aiplatform.googleapis.com",
 )
 WORKER_SA_ROLES = (
     "roles/logging.logWriter",
@@ -91,7 +95,9 @@ USER_ON_SA_ROLES = (
 FORWARDED_ENV_KEYS = (
     "AGY_ADC_AUTH",
     "AGENT_GEMINI_PLATFORM_INFERENCE",
-    "GOOGLE_CLOUD_DEVELOPER_PLUGIN",
+    "GOOGLE_GENAI_USE_ENTERPRISE",
+    "JUDGE_TIMEOUT_SEC",
+    "JUDGE_ATTEMPT_TIMEOUT_SEC",
     "GOOGLE_MCP_SERVERS",
     "HARBOR_MORE_INSTRUCTIONS",
     "GOOGLE_TASK_RUNNER_SA",
@@ -371,8 +377,7 @@ elif len(resolved) > 1:
 ')"
 if [ -n "${PLUGIN_HOST_DIR}" ] && [ -d "${PLUGIN_HOST_DIR}" ]; then
   chmod -R a+rX "${PLUGIN_HOST_DIR}"
-  export GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH="${PLUGIN_HOST_DIR}"
-  export GOOGLE_CLOUD_DEVELOPER_PLUGIN="${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-api_key_only}"
+  export HARBOR_PLUGINS_DIR="${PLUGIN_HOST_DIR}"
 fi
 
 cd "${EFFECTIVE_WS}"
@@ -386,6 +391,8 @@ spec = json.load(open("/workspace/.trial_spec.json", encoding="utf-8"))
 for arg in spec.get("harbor_args", []):
     if arg == "/workspace" or arg.startswith("/workspace/"):
         arg = ws + arg[len("/workspace"):]
+    elif "=/workspace/" in arg:
+        arg = arg.replace("=/workspace/", "=" + ws + "/", 1)
     print(arg)
 ')
 
@@ -394,18 +401,105 @@ mkdir -p "${EFFECTIVE_WS}/jobs/${BUILD_ID}"
 tail -n +1 -F "${EFFECTIVE_WS}/jobs/${BUILD_ID}/job.log" 2>/dev/null &
 JOB_LOG_TAIL_PID=$!
 
-harbor run \\
-  -p "${REMOTE_TASK_PATH}" \\
-  -e docker \\
-  --ek "sandbox_project=${SANDBOX_PROJECT}" \\
-  --ek "worker_project=${WORKER_PROJECT:-}" \\
-  --ek "region=${TARGET_REGION}" \\
-  --ek "cloud_build_id=${BUILD_ID}" \\
-  --jobs-dir "${EFFECTIVE_WS}/jobs" \\
-  --job-name "${BUILD_ID}" \\
-  -y \\
+HARBOR_CMD=(
+  harbor run
+  -p "${REMOTE_TASK_PATH}"
+  -e docker
+  --ek "sandbox_project=${SANDBOX_PROJECT}"
+  --ek "worker_project=${WORKER_PROJECT:-}"
+  --ek "region=${TARGET_REGION}"
+  --ek "cloud_build_id=${BUILD_ID}"
+  --jobs-dir "${EFFECTIVE_WS}/jobs"
+  --job-name "${BUILD_ID}"
+  -y
   "${HARBOR_ARGS[@]}"
+)
+
+# Run context for trial data and reports: the exact harbor command line and the non-secret
+# environment (build_run_context in cloud_build_runner.py), saved by provision to
+# /handoff/run_context.json and rendered by the judge.
+cat >/tmp/.harbor_run_context.py <<'RCPYEOF'
+__RUN_CONTEXT_SOURCE__
+import base64, json, os, sys
+spec = json.load(open("/workspace/.trial_spec.json", encoding="utf-8"))
+extra = {
+    "cloud_build_id": os.environ.get("BUILD_ID", ""),
+    "sandbox_project": os.environ.get("SANDBOX_PROJECT", ""),
+    "worker_project": os.environ.get("WORKER_PROJECT", ""),
+    "region": os.environ.get("TARGET_REGION", ""),
+}
+if spec.get("plugin_dirs"):
+    extra["plugins"] = spec["plugin_dirs"]
+ctx = build_run_context(sys.argv[1:], dict(os.environ), extra=extra)
+print(base64.b64encode(json.dumps(ctx, sort_keys=True).encode()).decode())
+RCPYEOF
+HARBOR_RUN_CONTEXT="$(python3 /tmp/.harbor_run_context.py "${HARBOR_CMD[@]}")"
+export HARBOR_RUN_CONTEXT
+
+"${HARBOR_CMD[@]}"
 """
+
+
+# Defined once as source text: exec'd below for this module (and its tests) and embedded verbatim
+# in the Cloud Build step, so the step's run context uses exactly the tested code.
+_RUN_CONTEXT_SOURCE = r'''
+import re as _rc_re
+import shlex as _rc_shlex
+
+_RC_SENSITIVE = _rc_re.compile(r"KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH", _rc_re.IGNORECASE)
+_RC_ALWAYS_SECRET = {"GOOGLE_ADC_JSON", "RELAY_SECRET"}
+_RC_SAFE_VALUES = {"", "true", "false", "1", "0", "yes", "no", "on", "off", "auto", "none"}
+_RC_ENV_PREFIXES = (
+    "GOOGLE_", "AGY_", "AGENT_", "HARBOR_", "JUDGE_", "SKIP_", "GEMINI_", "OPENAI_",
+    "ANTHROPIC_", "ADMIN_", "IDENTITY_", "EXPECT_", "CLOUDSDK_",
+)
+_RC_ENV_EXCLUDE = {"HARBOR_RUN_CONTEXT"}
+_RC_KV_FLAGS = {"--ae", "--agent-env", "--ve", "--verifier-env", "--ak", "--agent-kwarg"}
+
+
+def _rc_redact(name, value):
+    if name in _RC_ALWAYS_SECRET:
+        return "[REDACTED]"
+    if _RC_SENSITIVE.search(name) and str(value).strip().lower() not in _RC_SAFE_VALUES:
+        return "[REDACTED]"
+    return value
+
+
+def build_run_context(argv, env, extra=None):
+    """Return {"harbor_command", "env", **extra} with secret values replaced by [REDACTED]."""
+    shown = []
+    redact_next = False
+    for arg in argv:
+        if redact_next and "=" in arg:
+            name, _, value = arg.partition("=")
+            arg = name + "=" + str(_rc_redact(name, value))
+        redact_next = arg in _RC_KV_FLAGS
+        shown.append(arg)
+    ctx = {
+        "harbor_command": " ".join(_rc_shlex.quote(a) for a in shown),
+        "env": {
+            k: _rc_redact(k, v)
+            for k, v in sorted(env.items())
+            if k.startswith(_RC_ENV_PREFIXES) and k not in _RC_ENV_EXCLUDE
+        },
+    }
+    ctx.update(extra or {})
+    return ctx
+'''
+exec(_RUN_CONTEXT_SOURCE, globals())  # noqa: S102 — defines build_run_context
+CLOUDBUILD_STEP_SCRIPT = CLOUDBUILD_STEP_SCRIPT.replace(
+    "__RUN_CONTEXT_SOURCE__", _RUN_CONTEXT_SOURCE.strip()
+)
+
+PLUGIN_MARKETPLACE = "harbor-local"
+CONTAINER_PLUGINS_ROOT = "/agent_handoff/plugins"
+CODEX_PLUGIN_CONFIG_NAME = ".harbor_codex_plugins.toml"
+_PLUGIN_MANIFESTS = (
+    "plugin.json",
+    ".claude-plugin/plugin.json",
+    ".codex-plugin/plugin.json",
+    ".antigravity-plugin/plugin.json",
+)
 
 
 class ConfigError(RuntimeError):
@@ -559,6 +653,179 @@ def resolve_worker_project(
     raise ConfigError(
         "Worker project is not set. Pass --project, set GOOGLE_CLOUD_PROJECT, "
         "or configure `gcloud config set project <PROJECT_ID>`."
+    )
+
+
+def cloud_build_console_url(build_id: str, region: str, project: str) -> str:
+    """Return the Google Cloud console URL of a (regional) Cloud Build build."""
+    return (
+        "https://console.cloud.google.com/cloud-build/builds;"
+        f"region={region or 'global'}/{build_id}?project={project}"
+    )
+
+
+ANTIGRAVITY_AGENTS = frozenset({"antigravity-cli", "antigravity-sdk"})
+_TRUE_STRINGS = frozenset({"true", "1", "yes", "on"})
+_FALSE_STRINGS = frozenset({"false", "0", "no", "off"})
+
+
+def _harbor_arg_values(harbor_args: list[str], *flags: str) -> list[str]:
+    """Return every value given to any of `flags` (`-a x` and `--agent=x` forms)."""
+    values: list[str] = []
+    for i, arg in enumerate(harbor_args):
+        for flag in flags:
+            if arg == flag and i + 1 < len(harbor_args):
+                values.append(harbor_args[i + 1])
+            elif arg.startswith(f"{flag}="):
+                values.append(arg.split("=", 1)[1])
+    return values
+
+
+def _normalize_bool_env(val: str | None) -> str | None:
+    if val is None:
+        return None
+    s = val.strip().lower()
+    if not s:
+        return None
+    if s in _TRUE_STRINGS:
+        return "true"
+    if s in _FALSE_STRINGS:
+        return "false"
+    return val.strip()
+
+
+def _has_gemini_api_key(harbor_args: list[str], env: dict[str, str]) -> bool:
+    key_names = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    if any(env.get(name, "").strip() for name in key_names):
+        return True
+    for ae in _harbor_arg_values(harbor_args, "--ae", "--agent-env"):
+        name, _, value = ae.partition("=")
+        if name.strip() in key_names and value.strip():
+            return True
+    return False
+
+
+def resolve_agy_auth_env(
+    harbor_args: list[str], env: dict[str, str]
+) -> tuple[str | None, str | None]:
+    """Resolve (AGY_ADC_AUTH, GOOGLE_GENAI_USE_ENTERPRISE) for a trial.
+
+    Harbor reads AGY_ADC_AUTH from the host environment of `harbor run` (never pass it
+    with --ae: the AUTH substring makes Harbor redact every literal "true").
+    For Antigravity agents (antigravity-cli, antigravity-sdk):
+    1. If GOOGLE_GENAI_USE_ENTERPRISE is set, set AGY_ADC_AUTH to that value.
+    2. If AGY_ADC_AUTH is None and (GEMINI_API_KEY is None or GEMINI_API_KEY == ""),
+       set AGY_ADC_AUTH = "true".
+    3. If GOOGLE_GENAI_USE_ENTERPRISE is None, set GOOGLE_GENAI_USE_ENTERPRISE = AGY_ADC_AUTH.
+    """
+    enterprise = _normalize_bool_env(env.get("GOOGLE_GENAI_USE_ENTERPRISE"))
+    adc_auth = _normalize_bool_env(env.get("AGY_ADC_AUTH"))
+
+    agents = _harbor_arg_values(harbor_args, "-a", "--agent")
+    if not any(agent in ANTIGRAVITY_AGENTS for agent in agents):
+        if enterprise is not None:
+            adc_auth = enterprise
+        elif adc_auth is not None:
+            enterprise = adc_auth
+        return adc_auth, enterprise
+
+    # 1. If GOOGLE_GENAI_USE_ENTERPRISE is set, set AGY_ADC_AUTH to that value.
+    if enterprise is not None:
+        adc_auth = enterprise
+
+    # 2. If AGY_ADC_AUTH is None and (GEMINI_API_KEY is None or GEMINI_API_KEY == ""),
+    #    AGY_ADC_AUTH=true.
+    if adc_auth is None and not _has_gemini_api_key(harbor_args, env):
+        adc_auth = "true"
+
+    # 3. If GOOGLE_GENAI_USE_ENTERPRISE is None, set GOOGLE_GENAI_USE_ENTERPRISE = AGY_ADC_AUTH.
+    if enterprise is None:
+        enterprise = adc_auth
+
+    return adc_auth, enterprise
+
+
+def resolve_agy_adc_auth(harbor_args: list[str], env: dict[str, str]) -> str | None:
+    """Return the resolved AGY_ADC_AUTH value for a trial."""
+    return resolve_agy_auth_env(harbor_args, env)[0]
+
+
+@dataclass(frozen=True)
+class PluginInfo:
+    name: str
+    version: str
+    root: pathlib.Path
+
+
+def _load_json_dict(path: pathlib.Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def find_plugins(dirs: list[pathlib.Path]) -> list[PluginInfo]:
+    """Find plugin roots (any harness manifest) under `dirs`, shallowest first.
+
+    Mirrors the provision entrypoint's staging, so the names and versions here match the
+    installed state written inside the container.
+    """
+    roots: list[pathlib.Path] = []
+    for src in dirs:
+        manifests = sorted(
+            src.rglob("plugin.json"), key=lambda m: (len(m.parts), str(m))
+        )
+        for manifest in manifests:
+            root = (
+                manifest.parent.parent
+                if manifest.parent.name.startswith(".")
+                else manifest.parent
+            )
+            if root not in roots and not any(r in root.parents for r in roots):
+                roots.append(root)
+    plugins: list[PluginInfo] = []
+    for root in roots:
+        meta: dict[str, Any] = {}
+        for rel in _PLUGIN_MANIFESTS:
+            for k, v in _load_json_dict(root / rel).items():
+                meta.setdefault(k, v)
+        name = str(meta.get("name") or root.name)
+        if any(p.name == name for p in plugins):
+            continue
+        plugins.append(
+            PluginInfo(name, str(meta.get("version") or "0.0.0-local"), root)
+        )
+    return plugins
+
+
+def codex_plugin_config_toml(plugins: list[PluginInfo]) -> str:
+    """Codex config.toml entries that enable the staged plugins (Harbor writes config.toml itself)."""
+    lines = [
+        f"[marketplaces.{PLUGIN_MARKETPLACE}]",
+        'source_type = "local"',
+        f'source = "{CONTAINER_PLUGINS_ROOT}"',
+        "",
+    ]
+    for p in plugins:
+        lines += [f'[plugins."{p.name}@{PLUGIN_MARKETPLACE}"]', "enabled = true", ""]
+    return "\n".join(lines)
+
+
+def derive_google_mcp_servers(mcp_config_paths: list[pathlib.Path]) -> str:
+    """Comma-separated server names declared in --mcp-config files (for GOOGLE_MCP_SERVERS)."""
+    names: list[str] = []
+    for path in mcp_config_paths:
+        servers = _load_json_dict(path).get("mcpServers")
+        if isinstance(servers, dict):
+            names += [n for n in servers if n not in names]
+    return ",".join(names)
+
+
+def _has_agent_kwarg(harbor_args: list[str], key: str) -> bool:
+    return any(
+        v.split("=", 1)[0] == key
+        for v in _harbor_arg_values(harbor_args, "--ak", "--agent-kwarg")
     )
 
 
@@ -1073,22 +1340,6 @@ def _is_ancestor_of_any(path: pathlib.Path, targets: list[pathlib.Path]) -> bool
     return any(path in t.parents for t in targets)
 
 
-def _is_harbor_native_skill_dir(path: pathlib.Path) -> bool:
-    """Return True if `path` conforms to Harbor's `_find_skill_dirs` without plugin metadata."""
-    if not path.is_dir():
-        return False
-    if any(path.rglob("plugin.json")):
-        return False
-    if any(p.is_dir() and p.name == "rules" for p in path.rglob("*")):
-        return False
-    if (path / "SKILL.md").is_file():
-        return True
-    child_dirs = [
-        c for c in path.iterdir() if c.is_dir() and not c.name.startswith(".")
-    ]
-    return bool(child_dirs) and all((c / "SKILL.md").is_file() for c in child_dirs)
-
-
 def _add_file_to_tar(
     tf: tarfile.TarFile,
     fpath: pathlib.Path,
@@ -1253,7 +1504,6 @@ def _resolve_input_path(
 def create_staged_archive(
     *,
     task_path: pathlib.Path,
-    plugin_host_path: pathlib.Path | None,
     skill_paths: list[str],
     mcp_config_paths: list[pathlib.Path],
     trial_env: dict[str, str],
@@ -1284,18 +1534,17 @@ def create_staged_archive(
 
     remote_task_path = stage_local_path(resolved_task, f"tasks/{resolved_task.name}")
 
-    all_plugin_inputs: list[pathlib.Path] = []
-    if plugin_host_path is not None:
-        all_plugin_inputs.append(plugin_host_path)
-    for p in plugin_paths or []:
-        if p not in all_plugin_inputs:
-            all_plugin_inputs.append(p)
-
     remote_plugin_paths: list[str] = []
-    for idx, raw_plugin in enumerate(all_plugin_inputs):
+    resolved_plugins: list[pathlib.Path] = []
+    for idx, raw_plugin in enumerate(dict.fromkeys(plugin_paths or [])):
         resolved_plugin = _resolve_input_path(raw_plugin, ws_root)
         if not resolved_plugin.is_dir():
             raise ConfigError(f"Plugin directory '{raw_plugin}' does not exist.")
+        if not find_plugins([resolved_plugin]):
+            raise ConfigError(
+                f"No plugin manifest (plugin.json) found under '{raw_plugin}'."
+            )
+        resolved_plugins.append(resolved_plugin)
         rem_p = stage_local_path(
             resolved_plugin, f"plugins/{idx}_{resolved_plugin.name}"
         )
@@ -1313,11 +1562,12 @@ def create_staged_archive(
             else None
         )
         if candidate is not None and candidate.exists():
+            if candidate.is_dir() and find_plugins([candidate]):
+                raise ConfigError(
+                    f"'{raw_skill}' contains a plugin (plugin.json); pass it with --plugin, not --skill."
+                )
             rem_s = stage_local_path(candidate, f"skills/{idx}_{candidate.name}")
-            if candidate.is_dir() and rem_s not in remote_plugin_paths:
-                remote_plugin_paths.append(rem_s)
-            if _is_harbor_native_skill_dir(candidate):
-                remote_skills.append(rem_s)
+            remote_skills.append(rem_s)
         else:
             remote_skills.append(raw_skill)
 
@@ -1331,6 +1581,19 @@ def create_staged_archive(
         rem_m = stage_local_path(resolved_mcp, f"mcp_configs/{idx}_{resolved_mcp.name}")
         remote_mcp_configs.append(rem_m)
 
+    # A local agent binary (`--ak binary_path=...`, e.g. a patched agy) is staged and rewritten.
+    staged_args: list[str] = []
+    expect_kwarg = False
+    for arg in harbor_args or []:
+        if expect_kwarg and arg.startswith("binary_path="):
+            local_bin = _resolve_input_path(pathlib.Path(arg.split("=", 1)[1]), ws_root)
+            if local_bin.is_file():
+                arg = "binary_path=" + stage_local_path(
+                    local_bin, f"binaries/{local_bin.name}"
+                )
+        expect_kwarg = arg in ("--ak", "--agent-kwarg")
+        staged_args.append(arg)
+
     for idx, inc_path in enumerate(include_paths or []):
         resolved_inc = _resolve_input_path(inc_path, ws_root)
         if not resolved_inc.exists():
@@ -1342,7 +1605,21 @@ def create_staged_archive(
         for ext_src, ext_arc in external_mounts:
             _add_path_to_tar(tf, ext_src, ext_arc)
 
-        full_harbor_args = list(harbor_args or [])
+        full_harbor_args = staged_args
+        agents = _harbor_arg_values(full_harbor_args, "-a", "--agent")
+        if (
+            resolved_plugins
+            and "codex" in agents
+            and not _has_agent_kwarg(full_harbor_args, "config")
+        ):
+            toml_text = codex_plugin_config_toml(find_plugins(resolved_plugins))
+            _add_bytes_to_tar(
+                tf, CODEX_PLUGIN_CONFIG_NAME, toml_text.encode("utf-8"), mode=0o644
+            )
+            full_harbor_args += [
+                "--ak",
+                f"config=/workspace/{CODEX_PLUGIN_CONFIG_NAME}",
+            ]
         for s_arg in remote_skills:
             full_harbor_args.extend(["--skill", s_arg])
         for m_arg in remote_mcp_configs:
@@ -1582,7 +1859,8 @@ def run_builds_with_project_pool(
                     )
                 _log(
                     f"Submitted build {build_id} for {item.task_name} "
-                    f"(attempt {item.attempt_index}) on sandbox project {sb_project}"
+                    f"(attempt {item.attempt_index}) on sandbox project {sb_project}: "
+                    f"{cloud_build_console_url(build_id, region, worker_project)}"
                 )
                 active[build_id] = (item, sb_project)
 
@@ -1616,7 +1894,8 @@ def run_builds_with_project_pool(
                     detail_suffix = f" ({failure_detail})" if failure_detail else ""
                     _log(
                         f"Build {build_id} ({item.task_name} attempt {item.attempt_index} "
-                        f"on {sb_project}) finished with status: {status}{detail_suffix} -> {gcs_job_uri}"
+                        f"on {sb_project}) finished with status: {status}{detail_suffix} -> {gcs_job_uri} | "
+                        f"{cloud_build_console_url(build_id, region, worker_project)}"
                     )
                     completed.append(
                         CompletedBuild(
@@ -2036,7 +2315,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-m",
         "--model",
         default="",
-        help="Model name passed to `harbor run -m` (e.g. google/gemini-3.8-flash).",
+        help="Model name passed to `harbor run -m` (e.g. google/gemini-4-argon-medium).",
     )
     parser.add_argument(
         "--ak",
@@ -2074,11 +2353,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=[],
         help="Plugin or skill directory (repeatable). Relative paths are automatically included.",
-    )
-    parser.add_argument(
-        "--plugin-host-path",
-        default="",
-        help="Local plugin directory to mount as GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH.",
     )
     parser.add_argument(
         "--include",
@@ -2218,12 +2492,12 @@ def main(argv: list[str] | None = None) -> int:
         trial_env = {
             k: env[k] for k in FORWARDED_ENV_KEYS if env.get(k, "").strip() != ""
         }
-        plugin_host_raw = (
-            args.plugin_host_path.strip()
-            or env.get("GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH", "").strip()
-        )
-        plugin_host_path = pathlib.Path(plugin_host_raw) if plugin_host_raw else None
         mcp_config_paths = [pathlib.Path(p) for p in args.mcp_configs]
+        # The google-mcp-proxy allow-list and Stage 1 API enablement follow --mcp-config.
+        if mcp_config_paths and not trial_env.get("GOOGLE_MCP_SERVERS"):
+            derived = derive_google_mcp_servers(mcp_config_paths)
+            if derived:
+                trial_env["GOOGLE_MCP_SERVERS"] = derived
 
         extra = list(args.extra_harbor_args)
         if extra and extra[0] == "--":
@@ -2240,6 +2514,35 @@ def main(argv: list[str] | None = None) -> int:
             harbor_args.extend(["--ae", ae])
         harbor_args.extend(extra)
 
+        agents_list = _harbor_arg_values(harbor_args, "-a", "--agent")
+        if "antigravity-cli" in agents_list:
+            if not _harbor_arg_values(harbor_args, "-m", "--model"):
+                harbor_args.extend(["-m", "google/gemini-4-argon-medium"])
+        elif "antigravity-sdk" in agents_list:
+            if not _harbor_arg_values(harbor_args, "-m", "--model"):
+                harbor_args.extend(["-m", "google/gemini-4-argon"])
+            if not any(
+                ak.partition("=")[0].strip() == "reasoning_effort"
+                for ak in _harbor_arg_values(harbor_args, "--ak", "--agent-kwarg")
+            ):
+                harbor_args.extend(["--ak", "reasoning_effort=medium"])
+
+        # Harbor reads AGY_ADC_AUTH from the host env of `harbor run`, which the build
+        # step populates from .trial_env.json (AGENT_GEMINI_PLATFORM_INFERENCE follows it).
+        adc_auth, use_enterprise = resolve_agy_auth_env(harbor_args, env)
+        if adc_auth is not None:
+            trial_env["AGY_ADC_AUTH"] = adc_auth
+        else:
+            trial_env.pop("AGY_ADC_AUTH", None)
+        if use_enterprise is not None:
+            trial_env["GOOGLE_GENAI_USE_ENTERPRISE"] = use_enterprise
+        else:
+            trial_env.pop("GOOGLE_GENAI_USE_ENTERPRISE", None)
+        _log(
+            f"AGY_ADC_AUTH={adc_auth or 'unset'}, "
+            f"GOOGLE_GENAI_USE_ENTERPRISE={use_enterprise or 'unset'}"
+        )
+
         uploaded_cache: set[str] = set()
         trial_items: list[TrialBuildItem] = []
 
@@ -2250,8 +2553,7 @@ def main(argv: list[str] | None = None) -> int:
                 tar_file = stage_root / f"bundle_{idx}_{t_path.name}.tar.gz"
                 staged = create_staged_archive(
                     task_path=t_path,
-                    plugin_host_path=plugin_host_path,
-                    plugin_paths=args.plugins,
+                    plugin_paths=[pathlib.Path(p) for p in args.plugins],
                     skill_paths=args.skills,
                     mcp_config_paths=mcp_config_paths,
                     include_paths=args.includes,

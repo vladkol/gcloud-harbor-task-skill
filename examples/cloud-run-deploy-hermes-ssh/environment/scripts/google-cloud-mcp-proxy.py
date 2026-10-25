@@ -254,8 +254,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if k.lower() not in STRIPPED_REQUEST_HEADERS
         }
         headers["Accept-Encoding"] = "identity"
-        if self.project_id:
-            headers["X-Goog-User-Project"] = self.project_id
 
         cred_mode = str(cfg.get("credentials", "agent"))
         api_key = ""
@@ -277,6 +275,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": f"credential resolution failed: {exc}"})
                 return
             headers["Authorization"] = f"Bearer {token}"
+            if self.project_id:
+                headers["X-Goog-User-Project"] = self.project_id
 
         try:
             upstream = self.session.request(

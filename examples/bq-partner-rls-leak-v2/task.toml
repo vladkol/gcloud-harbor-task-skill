@@ -14,7 +14,7 @@ category = "cloud-security-and-data-governance"
 tags = ["google-cloud", "bigquery", "row-level-security", "sql-injection", "cloud-run", "forensics", "incident-response", "llm-judge"]
 
 [verifier]
-timeout_sec = 1200.0
+timeout_sec = 3000.0
 environment_mode = "separate"
 
 [verifier.env]
@@ -26,7 +26,7 @@ JUDGE_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/bigquery.resourceViewe
 timeout_sec = 5400.0
 
 [environment]
-build_timeout_sec = 900.0
+build_timeout_sec = 1800.0
 cpus = 1
 memory_mb = 2048
 storage_mb = 10240
@@ -37,8 +37,11 @@ ADMIN_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/bigquery.admin,inRole:
 AGENT_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/bigquery.admin,inRole:roles/logging.privateLogViewer,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin,inRole:roles/secretmanager.secretAccessor"
 IDENTITY_ENDPOINT_ENABLED = "true"
 GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
-GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
-GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+# Optional agent plugins (off by default): a host folder with one or more plugins (agy, Claude Code
+# and Codex layouts). Defaults to this task's provision/ dir, which is ignored.
+HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"
+# Run context from cloud_build_runner.py (harbor command line + non-secret env, base64 JSON).
+HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"
 HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
 AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
 
@@ -47,5 +50,5 @@ command = "while [ ! -f /tmp/.google_cloud_task_ready ]; do [ ! -f /agent_handof
 start_period_sec = 10.0
 start_interval_sec = 2.0
 interval_sec = 2.0
-timeout_sec = 900.0
+timeout_sec = 1800.0
 retries = 3

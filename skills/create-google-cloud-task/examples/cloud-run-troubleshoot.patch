@@ -47,7 +47,7 @@ diff -ruN a/README.md b/README.md
 -     - Runs `tests/verify.sh` as `root` with `ADMIN_AVAILABLE_ROLES` for deterministic cloud state assertions (`deterministic_score`).
 -   - **Stage 3.2 (runs second — Antigravity SDK LLM-as-a-Judge)**:
 -     - Locks the `metadata` sidecar to read-only `JUDGE_AVAILABLE_ROLES` (`roles/viewer`, `roles/storage.objectViewer`, `roles/aiplatform.user`).
--     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-3.8-flash` (`ThinkingLevel.LOW`) over `tests/rubric.md` and `instruction.md`.
+-     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-4-argon` (`ThinkingLevel.LOW`, up to 30 minutes) over `tests/rubric.md` and `instruction.md`.
 -     - Outputs `/logs/verifier/trajectory_analysis.md` (covering the problem, obstacles faced, discoveries made, tools & techniques used, final result, and Judge token usage), `/logs/verifier/judge_report.json` (including `token_usage`), `/logs/verifier/judge_trajectory.json` (with per-step `usage_metadata`), and `/logs/verifier/reward-details.json` (for native rendering in `harbor view`).
 -   - **Optional Cleanup (runs third)**:
 -     - Unlocks `ADMIN_AVAILABLE_ROLES` on the `metadata` sidecar using a one-time unexported secret, clears `gcloud`'s token cache, and runs `tests/verify.sh --cleanup`.
@@ -174,8 +174,8 @@ diff -ruN a/README.md b/README.md
  
  # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
  export AGY_ADC_AUTH=true
--uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
-+uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+-uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
++uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
 --- a/instruction.md	2026-10-15 09:15:24
@@ -908,8 +908,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +cat /workspace/health_response.json
 +echo "Cloud Run remediation complete."
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-22 15:07:18
-+++ b/task.toml	2026-10-22 15:07:58
+--- a/task.toml	2026-10-24 14:19:21
++++ b/task.toml	2026-10-24 14:19:21
 @@ -11,14 +11,17 @@
  author_email = "team@harborframework.com"
  difficulty = "medium"
@@ -918,7 +918,7 @@ diff -ruN a/task.toml b/task.toml
 +tags = ["google-cloud", "cloud-run", "secret-manager", "iam", "troubleshooting", "llm-judge"]
  
  [verifier]
- timeout_sec = 600.0
+ timeout_sec = 2400.0
  environment_mode = "separate"
  
 +[verifier.env]
@@ -930,7 +930,7 @@ diff -ruN a/task.toml b/task.toml
  
  [environment]
  build_timeout_sec = 600.0
-@@ -28,24 +31,12 @@
+@@ -28,25 +31,15 @@
  skills_dir = "/etc/google-cloud-task/skills"
  
  [environment.env]
@@ -945,10 +945,11 @@ diff -ruN a/task.toml b/task.toml
 +AGENT_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin"
 +IDENTITY_ENDPOINT_ENABLED = "true"
  GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
--# Optional Google Cloud Developer plugin / skills (off by default): set to "true" for the official
--# `google-cloud-developer` plugin, to a GitHub tree URL / fork, or to "local" with GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH.
- GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
- GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+ # Optional agent plugins (off by default): a host folder with one or more plugins (agy, Claude Code
+ # and Codex layouts). Defaults to this task's provision/ dir, which is ignored.
+ HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"
+ # Run context from cloud_build_runner.py (harbor command line + non-secret env, base64 JSON).
+ HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"
 -# Optional extra instructions appended to the agent's environment and /workspace/resources.txt.
  HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
 -# Model inference with the agent's own token (adds the predict-only role and enables aiplatform.googleapis.com).
@@ -957,7 +958,7 @@ diff -ruN a/task.toml b/task.toml
  AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
  
  [environment.healthcheck]
-@@ -53,5 +44,5 @@
+@@ -54,5 +47,5 @@
  start_period_sec = 10.0
  start_interval_sec = 2.0
  interval_sec = 2.0

@@ -39,7 +39,7 @@ uv run harbor run -p examples/google-cloud-permissions-audit -e docker -a oracle
 # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae).
 # This adds `aiplatform.endpoints.predict` to the agent's token, which none of the audited permissions include.
 export AGY_ADC_AUTH=true
-uv run harbor run -p examples/google-cloud-permissions-audit -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+uv run harbor run -p examples/google-cloud-permissions-audit -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
 ```
 
 ### 2. Agent with Metadata Server Disabled (`AGENT_AVAILABLE_ROLES=none`)

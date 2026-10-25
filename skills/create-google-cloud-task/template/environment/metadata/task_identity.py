@@ -45,7 +45,7 @@ RUNNER_ACCOUNT_ID = "harbor-task-runner"
 # - iam.securityAdmin: project and resource-level setIamPolicy (no owner anywhere)
 # - storage.admin: bucket IAM & object lifecycle management (matches DEFAULT_ADMIN_ROLES)
 # - iap.tunnelResourceAccessor: IAP TCP forwarding (Cloud Run / Compute SSH); editor lacks it
-# - aiplatform.user: Vertex AI / Gemini Enterprise Agent Platform calls (matches DEFAULT_ADMIN_ROLES)
+# - aiplatform.user: Gemini platform (f.k.a. "Vertex AI") calls (matches DEFAULT_ADMIN_ROLES)
 RUNNER_ROLES = (
     "roles/editor",
     "roles/iam.securityAdmin",

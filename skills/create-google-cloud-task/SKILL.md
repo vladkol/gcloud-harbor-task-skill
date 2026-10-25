@@ -15,6 +15,7 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
 - [`references/architecture.md`](./references/architecture.md): containers, credentials, every stage, cleanup, Harbor lifecycle, security limits.
 - [`references/google-mcp.md`](./references/google-mcp.md): Google remote MCP servers via the `google-mcp-proxy`, and how to turn them on.
 - [`references/running-with-harbor.md`](./references/running-with-harbor.md): prerequisites, environment variables, `docker`/`podman`, running in Google Cloud Build, troubleshooting.
+- [`references/running-sxs-experiments.md`](./references/running-sxs-experiments.md): running side-by-side (SxS) evaluations across permutations of skills (`--skill`), MCP servers (`--mcp-config`), plugins (`HARBOR_PLUGINS_DIR` / `--plugin`), extra instructions (`HARBOR_MORE_INSTRUCTIONS`), and custom agent binaries (`--ak binary_path=...`).
 - [`scripts/cloud_build_runner.py`](./scripts/cloud_build_runner.py): zero-dependency CLI script to bootstrap a Harbor worker project and run single or multi-trial Harbor tasks in Google Cloud Build across a pool of disposable sandbox projects.
 
 ## Architecture in one screen
@@ -51,8 +52,8 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
      - For **troubleshooting / incident-response tasks** (such as `cloud-run-troubleshoot`), grant `"inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin"` so the agent is not blocked on diagnostic calls (`gcloud policy-troubleshoot iam`, `--billing-project`) or resource-level `setIamPolicy` bindings (`roles/resourcemanager.projectIamAdmin` only covers project-level IAM; `roles/iam.securityAdmin` covers resource-level `setIamPolicy` across secrets, Cloud Run services, service accounts, buckets, etc.). Enforce least-privilege requirements on the **workload's runtime service account and target resources** in `tests/verify.sh` and `tests/rubric.md`.
      - For **narrow resource tasks** that do not include `roles/editor` (such as `gcs-bucket`), always include `inRole:roles/serviceusage.serviceUsageConsumer` alongside `inRole:roles/viewer` and the service role so commands passing `--billing-project` or `X-Goog-User-Project` do not fail with `USER_PROJECT_DENIED`.
    - Set `IDENTITY_ENDPOINT_ENABLED = "true"` (in `[environment.env]` **and** `[verifier.env]`) only if the agent or verifier must call authenticated Cloud Run / Cloud Functions URLs.
-   - Keep `skills_dir = "/etc/google-cloud-task/skills"` in `[environment]`, and keep `GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"`, `GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"`, and `HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"` in `[environment.env]`. Never hard-code values that should come from the shell: `[environment.env]` overrides the shell, and `${VAR:-default}` is how to keep them switchable.
-   - Keep `AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"` (empty, so it follows the host's `AGY_ADC_AUTH`). Don't add an inference role to `AGENT_AVAILABLE_ROLES` yourself: the switch adds the predict-only role when the agent's model runs on the project. Hard-code `"true"` only if the task's own goal needs Gemini.
+   - Keep `skills_dir = "/etc/google-cloud-task/skills"` in `[environment]`, and keep `GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"`, `HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"`, `HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"`, and `HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"` in `[environment.env]`. Never hard-code values that should come from the shell: `[environment.env]` overrides the shell, and `${VAR:-default}` is how to keep them switchable.
+   - Keep `AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"` (empty, so it follows the host's `GOOGLE_GENAI_USE_ENTERPRISE` / `AGY_ADC_AUTH`). Don't add an inference role to `AGENT_AVAILABLE_ROLES` yourself: the switch adds the predict-only role when the agent's model runs on the project. Hard-code `"true"` only if the task's own goal needs Gemini.
    - Set the timeouts.
 3. **`provision/provision.sh`** (Stage 1, admin roles):
    - **Variables provided:** `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION`, `RESOURCE_SUFFIX` (use it in every resource name), `RESOURCES_FILE`, `AGENT_ENV_FILE`, `TF_STATE_DIR`, `TF_PLUGIN_DIR`.
@@ -67,7 +68,7 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
 5. **`tests/verify.sh`**:
    - With no arguments it is Stage 3.1: exit 0 or 1, using `gcloud` with admin roles. Use `find_workspace_file` to look in both `/workspace` and `/logs/artifacts/workspace`.
    - With `--cleanup` it is Stage 3.3: best-effort deletion (`|| true`), always exit 0. The template already handles `terraform destroy` of `/handoff/tfstate`.
-6. **`tests/rubric.md`**: keep the default (instruction-driven) or write per-criterion weights; see `template/README.md` for two examples. The judge model defaults to `gemini-3.8-flash`.
+6. **`tests/rubric.md`**: keep the default (instruction-driven) or write per-criterion weights; see `template/README.md` for two examples. The judge model defaults to `gemini-4-argon` with low thinking (`JUDGE_MODEL`, `JUDGE_THINKING_LEVEL`); the judge stage may take up to 30 minutes, so keep `[verifier].timeout_sec` at least 1800 s above the deterministic checks.
 7. **`solution/solve.sh`** + oracle run. Expect `reward = 1.0` and no leftover resources:
    ```bash
    export GOOGLE_ADC_JSON="$(cat ~/.config/gcloud/application_default_credentials.json)"
@@ -79,15 +80,16 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
    ```
    Outputs are in `jobs/<ts>/<task>__<id>/verifier/`: `reward.json`, `reward-details.json` (rendered by `harbor view`), `trajectory_analysis.md`, `judge_report.json`, `test-stdout.txt`.
 
-   To run with Antigravity CLI and Gemini in Agent Platform (authenticated with the agent's own downscoped token via the metadata sidecar), **export** `AGY_ADC_AUTH=true` in the shell (never pass it with `--ae`, see `references/running-with-harbor.md`), which also turns on `AGENT_GEMINI_PLATFORM_INFERENCE`:
+   To run with Antigravity CLI and Gemini platform (f.k.a. "Vertex AI") (authenticated with the agent's own downscoped token via the metadata sidecar), **export** `AGY_ADC_AUTH=true` in the shell (never pass it with `--ae`, see `references/running-with-harbor.md`), which also turns on `AGENT_GEMINI_PLATFORM_INFERENCE`:
    ```bash
    export AGY_ADC_AUTH=true
-   uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+   uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
    ```
-8. **Optional: Google Cloud Developer plugin / skills & Google remote MCP servers.** Both are off by default and can be toggled independently per run:
+8. **Optional: agent plugins, skills & Google remote MCP servers.** All are off by default and chosen per run:
    ```bash
-   # Enable the google-cloud-developer plugin (or set to a custom fork/tree URL):
-   export GOOGLE_CLOUD_DEVELOPER_PLUGIN=true
+   # Agent plugins (agy, Claude Code, Codex): a host folder with one or more plugins.
+   export HARBOR_PLUGINS_DIR=/path/to/plugins-folder
+   # Skills: harbor run ... --skill <path-or-url>   (Harbor's own flag, repeatable)
 
    # Enable Google remote MCP servers (requires both GOOGLE_MCP_SERVERS and --mcp-config):
    export GOOGLE_MCP_SERVERS=google-developer-knowledge
@@ -96,14 +98,14 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
    # Pass extra per-run instructions to the agent (e.g. "always use skills ..."):
    export HARBOR_MORE_INSTRUCTIONS="Always use the retrieving-developer-knowledge skill."
    ```
-   See [`references/google-mcp.md`](./references/google-mcp.md) for MCP credential modes (restricted API keys, downscoped access tokens, and Cloud Run identity tokens) and how to add a server.
+   See [`references/google-mcp.md`](./references/google-mcp.md) for MCP credential modes (restricted API keys, downscoped access tokens, and Cloud Run identity tokens) and [`references/running-sxs-experiments.md`](./references/running-sxs-experiments.md) for running side-by-side permutation experiments.
 9. **Hand off to the user (`README.md` and final response).** Always document and give the user a copy-pasteable run example with these required environment variables set (keeping placeholders for the project and region) and state that the first three are mandatory for every task created with this skill:
    ```bash
    export GOOGLE_ADC_JSON="$(cat ~/.config/gcloud/application_default_credentials.json)"
    export GOOGLE_CLOUD_PROJECT=my-sandbox-project
    export GOOGLE_CLOUD_REGION=my-region
 
-   # Optional: required if running antigravity-cli with Gemini in Agent Platform
+   # Optional: required if running antigravity-cli with Gemini platform
    export AGY_ADC_AUTH=true
    # Optional: defaults to `auto` (impersonates `harbor-task-runner@<project>`).
    # Set to `<email>` for a custom runner SA, or `none` to use the host ADC directly.
@@ -156,7 +158,7 @@ These constraints apply unless the user asked to do it differently:
 
 - [ ] Shared files are identical to the template (`scripts/check-shared-infra.sh` when working in this repo).
 - [ ] Every resource name contains `RESOURCE_SUFFIX`; gcloud-provisioned resources have a `provision/cleanup.sh`.
-- [ ] `AGENT_AVAILABLE_ROLES` is least privilege; `IDENTITY_ENDPOINT_ENABLED` is only on if needed; `skills_dir`, `GOOGLE_MCP_SERVERS`, `GOOGLE_CLOUD_DEVELOPER_PLUGIN`, `HARBOR_MORE_INSTRUCTIONS`, and `AGENT_GEMINI_PLATFORM_INFERENCE` are kept in `task.toml`.
+- [ ] `AGENT_AVAILABLE_ROLES` is least privilege; `IDENTITY_ENDPOINT_ENABLED` is only on if needed; `skills_dir`, `GOOGLE_MCP_SERVERS`, `HARBOR_PLUGINS_DIR`, `HARBOR_RUN_CONTEXT`, `HARBOR_MORE_INSTRUCTIONS`, and `AGENT_GEMINI_PLATFORM_INFERENCE` are kept in `task.toml`.
 - [ ] The oracle run gives `reward = 1.0`, and the project has no leftover resources afterwards.
 - [ ] `instruction.md` reads like a realistic user issue, gives away no clues or parts of the solution, and mentions no credential plumbing or verifier internals.
 - [ ] The task's `README.md` and your response to the user include the required environment variables (`GOOGLE_ADC_JSON`, `GOOGLE_CLOUD_PROJECT=my-sandbox-project`, `GOOGLE_CLOUD_REGION=my-region`) and optional `AGY_ADC_AUTH=true`, noting that the first three are required.

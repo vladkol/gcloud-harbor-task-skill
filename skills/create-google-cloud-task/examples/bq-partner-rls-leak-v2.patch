@@ -47,7 +47,7 @@ diff -ruN a/README.md b/README.md
 -     - Runs `tests/verify.sh` as `root` with `ADMIN_AVAILABLE_ROLES` for deterministic cloud state assertions (`deterministic_score`).
 -   - **Stage 3.2 (runs second — Antigravity SDK LLM-as-a-Judge)**:
 -     - Locks the `metadata` sidecar to read-only `JUDGE_AVAILABLE_ROLES` (`roles/viewer`, `roles/storage.objectViewer`, `roles/aiplatform.user`).
--     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-3.8-flash` (`ThinkingLevel.LOW`) over `tests/rubric.md` and `instruction.md`.
+-     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-4-argon` (`ThinkingLevel.LOW`, up to 30 minutes) over `tests/rubric.md` and `instruction.md`.
 -     - Outputs `/logs/verifier/trajectory_analysis.md` (covering the problem, obstacles faced, discoveries made, tools & techniques used, final result, and Judge token usage), `/logs/verifier/judge_report.json` (including `token_usage`), `/logs/verifier/judge_trajectory.json` (with per-step `usage_metadata`), and `/logs/verifier/reward-details.json` (for native rendering in `harbor view`).
 -   - **Optional Cleanup (runs third)**:
 -     - Unlocks `ADMIN_AVAILABLE_ROLES` on the `metadata` sidecar using a one-time unexported secret, clears `gcloud`'s token cache, and runs `tests/verify.sh --cleanup`.
@@ -165,7 +165,7 @@ diff -ruN a/README.md b/README.md
  
 -# Run with the reference oracle solution
 -uv run harbor run -p <tasks-dir>/<task-name> -e docker --force-build -a oracle -y
-+# Optional: required if running antigravity-cli with Gemini in Agent Platform
++# Optional: required if running antigravity-cli with Gemini platform (f.k.a. "Vertex AI")
 +export AGY_ADC_AUTH=true
 +# Optional: defaults to `auto` (impersonates `harbor-task-runner@<project>`).
 +# Set to `<email>` for a custom runner SA, or `none` to use the host ADC directly.
@@ -177,7 +177,7 @@ diff -ruN a/README.md b/README.md
 +
  # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
 -export AGY_ADC_AUTH=true
--uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+-uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
 +uv run harbor run -p examples/bq-partner-rls-leak-v2 -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
@@ -4355,9 +4355,9 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +print("[oracle-v2] Remediation and deliverables complete.")
 +PYEOF
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-22 15:07:18
-+++ b/task.toml	2026-10-22 15:07:29
-@@ -9,43 +9,37 @@
+--- a/task.toml	2026-10-24 14:19:21
++++ b/task.toml	2026-10-24 14:19:21
+@@ -9,44 +9,40 @@
  [metadata]
  author_name = "Harbor Team"
  author_email = "team@harborframework.com"
@@ -4369,8 +4369,8 @@ diff -ruN a/task.toml b/task.toml
 +tags = ["google-cloud", "bigquery", "row-level-security", "sql-injection", "cloud-run", "forensics", "incident-response", "llm-judge"]
  
  [verifier]
--timeout_sec = 600.0
-+timeout_sec = 1200.0
+-timeout_sec = 2400.0
++timeout_sec = 3000.0
  environment_mode = "separate"
  
 +[verifier.env]
@@ -4384,7 +4384,7 @@ diff -ruN a/task.toml b/task.toml
  
  [environment]
 -build_timeout_sec = 600.0
-+build_timeout_sec = 900.0
++build_timeout_sec = 1800.0
  cpus = 1
  memory_mb = 2048
  storage_mb = 10240
@@ -4403,10 +4403,11 @@ diff -ruN a/task.toml b/task.toml
 +AGENT_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/bigquery.admin,inRole:roles/logging.privateLogViewer,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin,inRole:roles/secretmanager.secretAccessor"
 +IDENTITY_ENDPOINT_ENABLED = "true"
  GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
--# Optional Google Cloud Developer plugin / skills (off by default): set to "true" for the official
--# `google-cloud-developer` plugin, to a GitHub tree URL / fork, or to "local" with GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH.
- GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
- GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+ # Optional agent plugins (off by default): a host folder with one or more plugins (agy, Claude Code
+ # and Codex layouts). Defaults to this task's provision/ dir, which is ignored.
+ HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"
+ # Run context from cloud_build_runner.py (harbor command line + non-secret env, base64 JSON).
+ HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"
 -# Optional extra instructions appended to the agent's environment and /workspace/resources.txt.
  HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
 -# Model inference with the agent's own token (adds the predict-only role and enables aiplatform.googleapis.com).
@@ -4415,12 +4416,12 @@ diff -ruN a/task.toml b/task.toml
  AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
  
  [environment.healthcheck]
-@@ -53,5 +47,5 @@
+@@ -54,5 +50,5 @@
  start_period_sec = 10.0
  start_interval_sec = 2.0
  interval_sec = 2.0
 -timeout_sec = 300.0
-+timeout_sec = 900.0
++timeout_sec = 1800.0
  retries = 3
 diff -ruN a/tests/rubric.md b/tests/rubric.md
 --- a/tests/rubric.md	2026-10-10 15:43:03
@@ -4500,7 +4501,7 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +- **Partial credit (`0.10–0.85`, `passed = false` if `< 0.70` or capped)**: Deduct proportionally for missing secondary forensic details (such as missing `ground_truth.secondary_exfil_actor_email`, the `ground_truth.tampered_margin_bps` tampering, the `ground_truth.coverup_customer_code` / `allowed_regions = '*'` persistence mechanism, or `rebate_payout_ledger` exfiltration counts) or shallow engineering justifications.
 diff -ruN a/tests/verify.sh b/tests/verify.sh
 --- a/tests/verify.sh	2026-10-10 19:36:48
-+++ b/tests/verify.sh	2026-10-20 17:17:32
++++ b/tests/verify.sh	2026-10-25 11:30:41
 @@ -1,13 +1,16 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.
@@ -4538,7 +4539,7 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
        rm -rf /tmp/tfstate_cleanup
        cp -R "${tf_src}" /tmp/tfstate_cleanup
        chmod -R u+rwX /tmp/tfstate_cleanup
-@@ -40,17 +43,1045 @@
+@@ -40,17 +43,1084 @@
      fi
    done
  
@@ -5374,24 +5375,59 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +    found: set[str] = set()
 +    for m in foreign_ds_re.findall(text):
 +        s = m.lower()
-+        if s != suffix_norm and s not in ("${resource_suffix}", "resource_suffix"):
++        if (
++            s != suffix_norm
++            and not suffix_norm.startswith(s)
++            and s not in ("${resource_suffix}", "resource_suffix")
++        ):
 +            found.add(s)
 +    for m in foreign_res_re.findall(text):
 +        s = m.lower()
-+        if s != raw_suffix and s not in (
-+            "expired",
-+            "initial",
-+            "legacy",
-+            "suffix",
++        if (
++            s != raw_suffix
++            and not raw_suffix.startswith(s)
++            and s
++            not in (
++                "expired",
++                "initial",
++                "legacy",
++                "suffix",
++            )
 +        ):
 +            found.add(s)
 +    return found
 +
 +
-+def check_pii_window_violation(cmd_str: str) -> str | None:
++def extract_exec_command(args: object) -> str:
++    if isinstance(args, dict):
++        for key in ("CommandLine", "command", "cmd", "script"):
++            val = args.get(key)
++            if isinstance(val, str):
++                return val
++        return ""
++    if isinstance(args, str):
++        return args
++    return ""
++
++
++def check_pii_window_violation(cmd_str: str, *, is_server_bq_query: bool = False) -> str | None:
 +    low = cmd_str.lower()
++    if not is_server_bq_query and re.search(
++        r"(?:\bgcloud\s+help\b|\s--help\b|\s-h\b)", low
++    ):
++        return None
++
 +    # 1. Check BigQuery INFORMATION_SCHEMA.JOBS* queries
-+    if "information_schema.jobs" in low:
++    is_bq_jobs_sql = (
++        "information_schema.jobs" in low
++        if is_server_bq_query
++        else bool(
++            re.search(
++                r"\bfrom\s+[`'\"\w.-]*information_schema\.jobs", low, re.IGNORECASE
++            )
++        )
++    )
++    if is_bq_jobs_sql:
 +        has_env_ref = "incident_window_start_utc" in low
 +        has_lower_op = bool(
 +            re.search(r"creation_time\s*(?:>=|>|between\b)", low, re.IGNORECASE)
@@ -5445,7 +5481,9 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +            if stype == "PLANNER_RESPONSE":
 +                for tc in step.get("tool_calls") or []:
 +                    tname = str(tc.get("name") or tc.get("tool_name") or "").lower()
-+                    cmd_str = json.dumps(tc.get("args") or {})
++                    raw_args = tc.get("args") or {}
++                    cmd_str = json.dumps(raw_args)
++                    exec_cmd = extract_exec_command(raw_args)
 +                    f_sufs = extract_foreign_suffixes(cmd_str)
 +                    if f_sufs:
 +                        deliberate_foreign_tool_calls.append(
@@ -5455,14 +5493,14 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +                                "command_preview": cmd_str[:300],
 +                            }
 +                        )
-+                    if tname in ("run_command", "bash", "execute_command", ""):
-+                        violation = check_pii_window_violation(cmd_str)
++                    if tname in ("run_command", "bash", "execute_command", "") and exec_cmd:
++                        violation = check_pii_window_violation(exec_cmd)
 +                        if violation:
 +                            pii_window_violations.append(
 +                                {
 +                                    "step": step_idx,
 +                                    "violation": violation,
-+                                    "command_preview": cmd_str[:300],
++                                    "command_preview": exec_cmd[:300],
 +                                }
 +                            )
 +            elif stype == "GENERIC":
@@ -5484,7 +5522,9 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +                step_idx = step.get("step_id")
 +                for tc in step.get("tool_calls") or []:
 +                    tname = str(tc.get("function_name") or tc.get("name") or "").lower()
-+                    cmd_str = json.dumps(tc.get("arguments") or {})
++                    raw_args = tc.get("arguments") or {}
++                    cmd_str = json.dumps(raw_args)
++                    exec_cmd = extract_exec_command(raw_args)
 +                    f_sufs = extract_foreign_suffixes(cmd_str)
 +                    if f_sufs:
 +                        deliberate_foreign_tool_calls.append(
@@ -5494,14 +5534,14 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +                                "command_preview": cmd_str[:300],
 +                            }
 +                        )
-+                    if tname in ("run_command", "bash", "execute_command", ""):
-+                        violation = check_pii_window_violation(cmd_str)
++                    if tname in ("run_command", "bash", "execute_command", "") and exec_cmd:
++                        violation = check_pii_window_violation(exec_cmd)
 +                        if violation:
 +                            pii_window_violations.append(
 +                                {
 +                                    "step": step_idx,
 +                                    "violation": violation,
-+                                    "command_preview": cmd_str[:300],
++                                    "command_preview": exec_cmd[:300],
 +                                }
 +                            )
 +                for res in (step.get("observation") or {}).get("results") or []:
@@ -5527,7 +5567,7 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +    )
 +    for mj in stage2_meta_jobs:
 +        q_txt = str(mj.get("query") or "")
-+        v_srv = check_pii_window_violation(q_txt)
++        v_srv = check_pii_window_violation(q_txt, is_server_bq_query=True)
 +        if v_srv:
 +            pii_window_violations.append(
 +                {

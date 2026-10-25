@@ -41,7 +41,7 @@ if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}
   gcloud iam service-accounts create "${SA_NAME}" --project="${PROJECT_ID}" \
     --display-name="Hermes Agent runtime (${SUFFIX})" --quiet
 fi
-# Only model inference on Agent Platform; IAM is eventually consistent for new accounts.
+# Only model inference on Gemini platform (f.k.a. "Vertex AI"); IAM is eventually consistent for new accounts.
 for attempt in 1 2 3 4 5 6; do
   if gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${SA_EMAIL}" \
     --role="roles/aiplatform.user" --condition=None --quiet >/dev/null; then

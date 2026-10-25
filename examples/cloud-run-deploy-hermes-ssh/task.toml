@@ -15,7 +15,7 @@ tags = ["google-cloud", "cloud-run", "cloud-run-instances", "ssh", "iap", "agent
 
 [verifier]
 # Stage 3.1 SSHes into the instance (IAP tunnel + OS Login certificate) and waits for a Gemini reply.
-timeout_sec = 1200.0
+timeout_sec = 3000.0
 environment_mode = "separate"
 
 [agent]
@@ -37,8 +37,11 @@ skills_dir = "/etc/google-cloud-task/skills"
 AGENT_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/resourcemanager.projectIamAdmin,inRole:roles/iam.securityAdmin,inRole:roles/iap.tunnelResourceAccessor"
 IDENTITY_ENDPOINT_ENABLED = "false"
 GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
-GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
-GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+# Optional agent plugins (off by default): a host folder with one or more plugins (agy, Claude Code
+# and Codex layouts). Defaults to this task's provision/ dir, which is ignored.
+HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"
+# Run context from cloud_build_runner.py (harbor command line + non-secret env, base64 JSON).
+HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"
 HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
 AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
 

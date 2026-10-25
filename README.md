@@ -4,7 +4,7 @@ A skill and a template for building [Harbor](https://github.com/harbor-framework
 
 - The agent never sees raw credentials. A metadata-server sidecar hands out tokens **downscoped** to the roles you choose.
 - A separate **provisioning stage** builds (or breaks) cloud resources before the agent starts.
-- A separate **verifier** runs deterministic `gcloud` checks plus an LLM judge (Antigravity SDK, `gemini-3.8-flash`). It writes Harbor-native rewards and a trajectory analysis.
+- A separate **verifier** runs deterministic `gcloud` checks plus an LLM judge (Antigravity SDK on Gemini platform (f.k.a. "Vertex AI"), `gemini-4-argon`, low thinking). It writes Harbor-native rewards and a trajectory analysis.
 - **Everything is cleaned up**: by the verifier, or by a shutdown safety net if the trial dies early.
 - Optional **Google remote MCP servers** (Developer Knowledge, Cloud Run, Logging, …) go through a credential-injecting proxy, so they can be switched on or off per run.
 
@@ -17,7 +17,7 @@ A skill and a template for building [Harbor](https://github.com/harbor-framework
 ```
 skills/create-google-cloud-task/     # the agent skill
 ├── SKILL.md                         #   entry point (workflow, checklist)
-├── references/                      #   architecture, Google MCP, running with Harbor
+├── references/                      #   architecture, Google MCP, running with Harbor, SxS experiments
 ├── scripts/                         #   cloud_build_runner.py (remote Cloud Build execution + multi-trial pool)
 ├── template/                        #   copy this to start a new task
 └── examples/                        #   for agents: each example task as a patch against template/
@@ -26,6 +26,8 @@ examples/                            # complete, runnable example tasks
 ├── cloud-run-troubleshoot/          #   complex: Terraform, packaged Python app, multiple obstacles
 ├── cloud-run-deploy-hermes-ssh/     #   open-ended: agent picks the workload (Cloud Run instance), SSH-only, Gemini
 ├── gke-dynamic-secret-scaleout/     #   GKE: GCS config drift + node-pool scale-out causing 50% 500s
+├── bq-partner-rls-leak/             #   BigQuery: multi-stage SQLi & RLS cover-up forensics + remediation
+├── bq-partner-rls-leak-v2/          #   BigQuery: incident forensics with compliance window constraint
 └── google-cloud-permissions-audit/  #   sandbox-boundary checks (metadata lockdown, identity tokens)
 scripts/
 ├── check-shared-infra.sh            # shared files identical to the template in every example?
@@ -47,14 +49,15 @@ export GOOGLE_CLOUD_REGION=my-region
 Optional environment variables:
 
 ```bash
-# Required when running Antigravity CLI (`-a antigravity-cli`) with Gemini on Agent Platform
+# Required when running Antigravity CLI (`-a antigravity-cli`) locally with Gemini platform
+# (`cloud_build_runner.py` sets AGY_ADC_AUTH=true and GOOGLE_GENAI_USE_ENTERPRISE=true automatically when GEMINI_API_KEY is unset)
 export AGY_ADC_AUTH=true
 
 # Required only if `docker` is Podman's CLI shim
 export PODMAN_COMPOSE_WARNING_LOGS=false
 ```
 
-`AGY_ADC_AUTH=true` also turns on `AGENT_GEMINI_PLATFORM_INFERENCE`: Stage 1 enables `aiplatform.googleapis.com`, and the agent's token gets one extra permission, `aiplatform.endpoints.predict`. Export `AGY_ADC_AUTH` in the shell (never pass it with `--ae`; see [`running-with-harbor.md`](skills/create-google-cloud-task/references/running-with-harbor.md)). Set `AGENT_GEMINI_PLATFORM_INFERENCE` explicitly to override it.
+`AGY_ADC_AUTH=true` (or `GOOGLE_GENAI_USE_ENTERPRISE=true`) also turns on `AGENT_GEMINI_PLATFORM_INFERENCE`: Stage 1 enables `aiplatform.googleapis.com`, and the agent's token gets one extra permission, `aiplatform.endpoints.predict`. Export `AGY_ADC_AUTH` in the shell (never pass it with `--ae`; see [`running-with-harbor.md`](skills/create-google-cloud-task/references/running-with-harbor.md)). Set `AGENT_GEMINI_PLATFORM_INFERENCE` explicitly to override it.
 
 ## Quick start
 
@@ -71,22 +74,24 @@ uv run harbor run -p examples/gcs-bucket -e docker -a oracle -y
 # Antigravity CLI, authenticated with the agent's own downscoped token (ADC via the metadata sidecar)
 export AGY_ADC_AUTH=true
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
-  -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+  -a antigravity-cli -m google/gemini-4-argon-medium -y
 ```
 
-Only Harbor's local Compose environments are supported: `-e docker` (Docker, or Podman via its `docker` shim) and `-e podman` (Harbor's native Podman runtime). See [`running-with-harbor.md`](skills/create-google-cloud-task/references/running-with-harbor.md).
+Supported environments are Harbor's local Compose environments (`-e docker` and `-e podman`) and Docker in Google Cloud Build ([`scripts/cloud_build_runner.py`](skills/create-google-cloud-task/scripts/cloud_build_runner.py)). See [`running-with-harbor.md`](skills/create-google-cloud-task/references/running-with-harbor.md).
 
 ## Creating a task
 
 Follow [`SKILL.md`](skills/create-google-cloud-task/SKILL.md), or let your coding agent do it with the skill installed. In short: copy `template/`, then edit only `task.toml`, `instruction.md`, `provision/`, `tests/verify.sh` (and optionally `tests/rubric.md`), and `solution/solve.sh`. Never edit `environment/`, `tests/docker-compose.yaml`, or `tests/resources/`.
 
-## Google Cloud Developer plugin, skills & Google remote MCP servers
+## Agent plugins, skills & Google remote MCP servers
 
-Both the `google-cloud-developer` plugin (skills + rules) and Google remote MCP servers are off by default, and can be switched on or off independently per run:
+Plugins, skills and Google remote MCP servers are off by default and can be chosen per run (see [`running-sxs-experiments.md`](skills/create-google-cloud-task/references/running-sxs-experiments.md) for running side-by-side permutation experiments):
 
 ```bash
-# Enable the google-cloud-developer plugin (or set to a custom GitHub fork/tree URL):
-export GOOGLE_CLOUD_DEVELOPER_PLUGIN=true
+# Agent plugins (agy, Claude Code and Codex layouts): one host folder with one or more plugins.
+export HARBOR_PLUGINS_DIR=/path/to/plugins-folder
+
+# Skills: Harbor's own flag (repeatable, local folder or git source): harbor run ... --skill <path-or-url>
 
 # Enable Google remote MCP servers (both GOOGLE_MCP_SERVERS and --mcp-config):
 export GOOGLE_MCP_SERVERS=google-developer-knowledge          # comma-separated server names
@@ -95,7 +100,7 @@ export GOOGLE_MCP_SERVERS=google-developer-knowledge          # comma-separated 
 export HARBOR_MORE_INSTRUCTIONS="Always use the retrieving-developer-knowledge skill."
 
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
-  -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y \
+  -a antigravity-cli -m google/gemini-4-argon-medium -y \
   --mcp-config examples/cloud-run-troubleshoot/environment/mcp/google-developer-knowledge.json   # one per server
 ```
 
@@ -109,7 +114,7 @@ How it works, briefly (details in [`google-mcp.md`](skills/create-google-cloud-t
   - `credentials: "api_key"` (e.g. `google-developer-knowledge`): Stage 1 provisions a trial-scoped API key restricted exclusively to the server's API (`developerknowledge.googleapis.com`) and exports its standard variable (`DEVELOPERKNOWLEDGE_API_KEY`) in `main` (deleted automatically in Stage 3.3 and shutdown cleanup). This allows both `google-mcp-proxy` and direct domain calls (such as `retrieving-developer-knowledge`'s REST fallback) to work without ever giving `main` an unrestricted token.
   - `credentials: "agent"` (default; e.g. `bigquery`, `cloud-run`, `storage`, `logging`, …): requires IAM OAuth 2.0 access tokens (`Authorization: Bearer <token>` + `X-Goog-User-Project`) and rejects API keys. Uses the agent's own downscoped token, so MCP can never exceed `AGENT_AVAILABLE_ROLES`.
   - Custom MCP servers on Cloud Run: require OIDC identity tokens (`gcloud auth print-identity-token`, enabled via `IDENTITY_ENDPOINT_ENABLED = "true"`).
-- **Skills & plugins:** `task.toml` sets `skills_dir = "/etc/google-cloud-task/skills"`. You can bundle skills/plugins directly inside a task (`provision/skills/` or `provision/plugins/`), toggle `GOOGLE_CLOUD_DEVELOPER_PLUGIN` (`true` or a custom GitHub tree URL), or pass `--skill <path-or-url>` to `harbor run`.
+- **Skills & plugins:** `task.toml` sets `skills_dir = "/etc/google-cloud-task/skills"`. Tasks can bundle skills (`provision/skills/`) and plugins (`provision/plugins/`); per run, pass skills with Harbor's `--skill <path-or-url>` and plugins with `HARBOR_PLUGINS_DIR=<folder>` (`cloud_build_runner.py --plugin <dir>`, repeatable). Plugins are installed for agy, Claude Code and Codex by writing each CLI's installed-plugin files (see `references/architecture.md`).
 - **Why two switches for MCP:** Harbor doesn't tell the containers which `--mcp-config` files you passed. `GOOGLE_MCP_SERVERS` tells provisioning which APIs/keys to enable, and tells the proxy what to allow.
 
 ## Maintaining this repository

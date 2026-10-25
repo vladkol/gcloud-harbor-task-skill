@@ -8,7 +8,7 @@ Generated from the skill template (`skills/create-google-cloud-task/template/` i
 2. **Stage 2 (`main` container)**: The agent runs with downscoped `AGENT_AVAILABLE_ROLES` (`inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer,inRole:roles/storage.admin`) and zero access to `/provision` or `/handoff`, discovers `$TARGET_BUCKET`, enables object versioning and uniform bucket-level access, applies the `managed-by=harbor` label, uploads `gs://${TARGET_BUCKET}/manifest.json`, and writes `/workspace/bucket_name.txt`.
 3. **Stage 3 (Separate Verifier)**:
    - **Stage 3.1 (`tests/verify.sh`)**: Deterministically verifies bucket properties, labels, `manifest.json` content, and `/workspace/bucket_name.txt`.
-   - **Stage 3.2 (`tests/rubric.md` + `tests/resources/judge.py`)**: Runs the Antigravity SDK LLM-as-a-Judge (`gemini-3.8-flash`, `GOOGLE_CLOUD_LOCATION=global`) as unprivileged user `judge` (`uid=1001`) with read-only Google Cloud permissions.
+   - **Stage 3.2 (`tests/rubric.md` + `tests/resources/judge.py`)**: Runs the Antigravity SDK LLM-as-a-Judge (`gemini-4-argon`, `ThinkingLevel.LOW`, `GOOGLE_CLOUD_LOCATION=global`) as unprivileged user `judge` (`uid=1001`) with read-only Google Cloud permissions.
    - **Stage 3.3 Cleanup (`tests/verify.sh --cleanup`)**: Deletes `gs://${TARGET_BUCKET}` recursively via `gcloud storage rm`.
 
 ## Running
@@ -24,5 +24,5 @@ uv run harbor run -p examples/gcs-bucket -e docker -a oracle -y
 
 # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
 export AGY_ADC_AUTH=true
-uv run harbor run -p examples/gcs-bucket -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+uv run harbor run -p examples/gcs-bucket -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
 ```

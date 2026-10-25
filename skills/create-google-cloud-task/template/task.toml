@@ -14,7 +14,7 @@ category = "cloud-infrastructure"
 tags = ["google-cloud", "llm-judge"]
 
 [verifier]
-timeout_sec = 600.0
+timeout_sec = 2400.0
 environment_mode = "separate"
 
 [agent]
@@ -37,10 +37,11 @@ IDENTITY_ENDPOINT_ENABLED = "false"
 # Google remote MCP servers (off by default): export GOOGLE_MCP_SERVERS=google-developer-knowledge[,...] in the shell
 # running `harbor run` AND pass `--mcp-config <task>/environment/mcp/<name>.json` for each of them.
 GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
-# Optional Google Cloud Developer plugin / skills (off by default): set to "true" for the official
-# `google-cloud-developer` plugin, to a GitHub tree URL / fork, or to "local" with GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH.
-GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
-GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+# Optional agent plugins (off by default): a host folder with one or more plugins (agy, Claude Code
+# and Codex layouts). Defaults to this task's provision/ dir, which is ignored.
+HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"
+# Run context from cloud_build_runner.py (harbor command line + non-secret env, base64 JSON).
+HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"
 # Optional extra instructions appended to the agent's environment and /workspace/resources.txt.
 HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
 # Model inference with the agent's own token (adds the predict-only role and enables aiplatform.googleapis.com).

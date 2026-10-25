@@ -34,7 +34,7 @@ write_rewards() {
 EOF
   printf '%s\n' "${primary}" > /logs/verifier/reward.txt
 
-  python3 - "${det_score}" "${j_score}" "${primary}" "${JUDGE_MODEL:-gemini-3.8-flash}" <<'PYEOF' || true
+  python3 - "${det_score}" "${j_score}" "${primary}" "${JUDGE_MODEL:-gemini-4-argon}" <<'PYEOF' || true
 import json
 import sys
 from pathlib import Path
@@ -277,7 +277,7 @@ protect_artifacts_and_tfstate
 # ==============================================================================
 # Stage 3.2 (Second): Antigravity SDK LLM-as-a-Judge (Read-Only Google Cloud + Unprivileged User)
 # ==============================================================================
-# While still in ADMIN_AVAILABLE_ROLES mode, ensure Vertex AI API is enabled if the Judge will run.
+# While still in ADMIN_AVAILABLE_ROLES mode, ensure Gemini platform API is enabled if the Judge will run.
 if [ "${SKIP_LLM_JUDGE:-false}" != "true" ] && ! is_roles_disabled "${JUDGE_AVAILABLE_ROLES:-}" && ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}" && [ -f /tests/rubric.md ]; then
   if ! gcloud services list --enabled --filter="name:aiplatform.googleapis.com" --format="value(name)" 2>/dev/null | grep -q "aiplatform.googleapis.com"; then
     gcloud services enable aiplatform.googleapis.com --quiet >/dev/null 2>&1 || true
@@ -315,13 +315,17 @@ else
   fi
 fi
 
+# Run context (harbor command line + non-secret env) for trial data and reports, judge or not.
+if [ -f /handoff/run_context.json ]; then
+  cp -f /handoff/run_context.json /logs/verifier/run_context.json 2>/dev/null || true
+fi
 JUDGE_SCORE="1.0"
 if [ "${SKIP_LLM_JUDGE:-false}" = "true" ] || is_roles_disabled "${JUDGE_AVAILABLE_ROLES:-}"; then
   echo "[Stage 3.2] LLM Judge disabled (SKIP_LLM_JUDGE=${SKIP_LLM_JUDGE:-false}, JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-}); defaulting judge_score=1.0"
   cp -rf /judge_workspace/. /logs/verifier/ 2>/dev/null || true
 elif [ -f /tests/rubric.md ]; then
   echo "=== [Stage 3.2] Running Antigravity SDK LLM-as-a-Judge (as unprivileged user 'judge') ==="
-  if timeout --kill-after=15s "${JUDGE_TIMEOUT_SEC:-420}s" runuser -u judge -- env \
+  if timeout --kill-after=15s "${JUDGE_TIMEOUT_SEC:-1800}s" runuser -u judge -- env \
       HOME=/home/judge \
       USER=judge \
       LOGNAME=judge \
@@ -330,9 +334,9 @@ elif [ -f /tests/rubric.md ]; then
       GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" \
       GOOGLE_CLOUD_REGION="${REGION}" \
       GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}" \
-      JUDGE_MODEL="${JUDGE_MODEL:-gemini-3.8-flash}" \
+      JUDGE_MODEL="${JUDGE_MODEL:-gemini-4-argon}" \
       JUDGE_THINKING_LEVEL="${JUDGE_THINKING_LEVEL:-low}" \
-      JUDGE_ATTEMPT_TIMEOUT_SEC="${JUDGE_ATTEMPT_TIMEOUT_SEC:-240}" \
+      JUDGE_ATTEMPT_TIMEOUT_SEC="${JUDGE_ATTEMPT_TIMEOUT_SEC:-1200}" \
       JUDGE_RETRY_MAX_WAIT_SEC="${JUDGE_RETRY_MAX_WAIT_SEC:-180}" \
       /opt/judge-venv/bin/python /tests/resources/judge.py \
         --rubric /tests/rubric.md \

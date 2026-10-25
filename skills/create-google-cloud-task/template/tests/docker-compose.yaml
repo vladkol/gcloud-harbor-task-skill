@@ -40,9 +40,12 @@ services:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}
       - GOOGLE_CLOUD_REGION=${GOOGLE_CLOUD_REGION:-}
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
-      - JUDGE_MODEL=${JUDGE_MODEL:-gemini-3.8-flash}
+      - JUDGE_MODEL=${JUDGE_MODEL:-gemini-4-argon}
       - JUDGE_THINKING_LEVEL=${JUDGE_THINKING_LEVEL:-low}
       - JUDGE_RETRY_MAX_WAIT_SEC=${JUDGE_RETRY_MAX_WAIT_SEC:-180}
+      # Whole judge stage (Stage 3.2) and a single judge session; keep the verifier timeout above it.
+      - JUDGE_TIMEOUT_SEC=${JUDGE_TIMEOUT_SEC:-1800}
+      - JUDGE_ATTEMPT_TIMEOUT_SEC=${JUDGE_ATTEMPT_TIMEOUT_SEC:-1200}
       - SKIP_LLM_JUDGE=${SKIP_LLM_JUDGE:-false}
       - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
       - JUDGE_AVAILABLE_ROLES=${JUDGE_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user}

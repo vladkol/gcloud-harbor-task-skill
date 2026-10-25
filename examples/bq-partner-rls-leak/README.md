@@ -42,7 +42,7 @@ export GOOGLE_ADC_JSON="$(cat ~/.config/gcloud/application_default_credentials.j
 export GOOGLE_CLOUD_PROJECT=my-sandbox-project
 export GOOGLE_CLOUD_REGION=my-region
 
-# Optional: required if running antigravity-cli with Gemini in Agent Platform
+# Optional: required if running antigravity-cli with Gemini platform (f.k.a. "Vertex AI")
 export AGY_ADC_AUTH=true
 # Optional: defaults to `auto` (impersonates `harbor-task-runner@<project>`).
 # Set to `<email>` for a custom runner SA, or `none` to use the host ADC directly.

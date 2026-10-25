@@ -2,7 +2,7 @@
 
 Generated from the skill template (`skills/create-google-cloud-task/template/` in this repository).
 
-The agent gets a user-style request: deploy [Hermes Agent](https://hermes-agent.nousresearch.com/) so it can run for days, costs nothing while not running, is secure, and is reachable over SSH. Hermes must use `gemini-3.8-flash` from Gemini Enterprise Agent Platform. The instruction never mentions Cloud Run. The agent has to work out that a **Cloud Run instance** is the right workload:
+The agent gets a user-style request: deploy [Hermes Agent](https://hermes-agent.nousresearch.com/) so it can run for days, costs nothing while not running, is secure, and is reachable over SSH. Hermes must use `gemini-3.8-flash` from Gemini platform (f.k.a. "Vertex AI"). The instruction never mentions Cloud Run. The agent has to work out that a **Cloud Run instance** is the right workload:
 - a singleton container with no request timeout
 - `--restart-policy=always` carries it across the ~7-day lifecycle restart
 - billed only while running
@@ -71,5 +71,5 @@ uv run harbor run -p examples/cloud-run-deploy-hermes-ssh -e docker -a oracle -y
 
 # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
 export AGY_ADC_AUTH=true
-uv run harbor run -p examples/cloud-run-deploy-hermes-ssh -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+uv run harbor run -p examples/cloud-run-deploy-hermes-ssh -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
 ```

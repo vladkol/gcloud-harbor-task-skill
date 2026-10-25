@@ -151,8 +151,12 @@ for _ in $(seq 1 720); do
       printf '%s google-mcp-proxy\n' "${PROXY_IP}" >>/etc/hosts 2>/dev/null || true
     fi
     ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true
+    expected_proj="${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}"
     if curl -sf --max-time 2 -H "Metadata-Flavor: Google" \
-      http://169.254.169.254/computeMetadata/v1/project/project-id >/dev/null 2>&1 &&
+      "http://${META_IP}/computeMetadata/v1/project/project-id" >/dev/null 2>&1 &&
+      got_proj="$(curl -sf --max-time 2 -H "Metadata-Flavor: Google" \
+        http://169.254.169.254/computeMetadata/v1/project/project-id 2>/dev/null)" &&
+      { [ -z "${expected_proj}" ] || [ "${got_proj}" = "${expected_proj}" ]; } &&
       curl -sf --max-time 2 -H "Metadata-Flavor: Google" \
         http://metadata.google.internal/computeMetadata/v1/project/numeric-project-id >/dev/null 2>&1; then
       rm -f /root/.config/gcloud/gce /home/judge/.config/gcloud/gce 2>/dev/null || true

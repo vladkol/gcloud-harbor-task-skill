@@ -8,7 +8,7 @@ Give the agent Google's remote MCP servers (Developer Knowledge, Cloud Run, Clou
 # ON (both are required):
 export GOOGLE_MCP_SERVERS=google-developer-knowledge            # comma-separated <name>s
 export AGY_ADC_AUTH=true                                         # the agent (see running-with-harbor.md)
-uv run harbor run -p <task> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium \
+uv run harbor run -p <task> -e docker -a antigravity-cli -m google/gemini-4-argon-medium \
   --mcp-config <task>/environment/mcp/google-developer-knowledge.json   # repeat per server
 
 # OFF: omit both. Agents get no MCP servers and the proxy refuses everything.
@@ -84,8 +84,8 @@ If only `--mcp-config` is given, the agent sees the server but the proxy returns
 
 1. **Public / principal-less Google MCP servers (`credentials: "api_key"`, e.g. `google-developer-knowledge`):**
    - These servers expose public catalog/documentation data and do not require an IAM principal, or they reject downscoped STS Credential Access Boundary tokens.
-   - When enabled (either via `GOOGLE_MCP_SERVERS=google-developer-knowledge` or via `GOOGLE_CLOUD_DEVELOPER_PLUGIN`), Stage 1 creates a trial-scoped Google Cloud API key restricted exclusively to the server's `required_apis` (`--api-target=service=developerknowledge.googleapis.com`), exports it under `api_key_env` (`DEVELOPERKNOWLEDGE_API_KEY`) in `agent_env.sh`, and records its resource name in `/handoff/api_keys.txt`.
-   - This lets the agent reach the server both through `google-mcp-proxy` (`--mcp-config`) **and** directly by its original domain name (`https://developerknowledge.googleapis.com/...` via skills such as `retrieving-developer-knowledge`) without ever exposing an unrestricted token.
+   - When enabled (either via `GOOGLE_MCP_SERVERS=google-developer-knowledge`, or because a staged plugin or task skill references its `api_key_env`, e.g. a plugin MCP config with `${DEVELOPERKNOWLEDGE_API_KEY}`), Stage 1 creates a trial-scoped Google Cloud API key restricted exclusively to the server's `required_apis` (`--api-target=service=developerknowledge.googleapis.com`), exports it under `api_key_env` (`DEVELOPERKNOWLEDGE_API_KEY`) in `agent_env.sh`, and records its resource name in `/handoff/api_keys.txt`.
+   - This lets the agent reach the server both through `google-mcp-proxy` (`--mcp-config`, where the proxy injects `X-Goog-Api-Key` and omits `X-Goog-User-Project` so Google's API gateway does not check `serviceusage.services.use` against an absent OAuth Bearer token) **and** directly by its original domain name (`https://developerknowledge.googleapis.com/...` via skills such as `retrieving-developer-knowledge`) without ever exposing an unrestricted token.
    - Stage 3.3 and the `cleanup` safety-net service automatically delete all keys in `/handoff/api_keys.txt` when the trial ends.
 
 2. **Google Cloud resource MCP servers (`credentials: "agent"`, e.g. `bigquery`, `cloud-run`, `storage`, `compute`, `gke`, `cloud-sql`, `alloydb`, `logging`, `monitoring`, `network-management`, `cloud-assist`):**
@@ -97,21 +97,14 @@ If only `--mcp-config` is given, the agent sees the server but the proxy returns
    - Custom MCP servers running on authenticated Cloud Run services require an **OIDC identity token** (`Authorization: Bearer $(gcloud auth print-identity-token --audiences=https://<service-url>)`) and `roles/run.invoker`.
    - Set `IDENTITY_ENDPOINT_ENABLED = "true"` in `[environment.env]` (and `[verifier.env]` if verified in Stage 3) so the metadata server enables `/computeMetadata/v1/instance/service-accounts/default/identity`.
 
-## Combining MCP servers with the `google-cloud-developer` plugin and skills
+## Combining MCP servers with plugins and skills
 
-Tasks can run in any combination of plugin/skills and MCP servers:
+Tasks can run in any combination of plugins, skills and MCP servers (see [`running-sxs-experiments.md`](./running-sxs-experiments.md) for running side-by-side permutation experiments):
 
-- **Neither (baseline):** leave `GOOGLE_CLOUD_DEVELOPER_PLUGIN` and `GOOGLE_MCP_SERVERS` unset, and omit `--mcp-config`.
-- **Plugin only (`GOOGLE_CLOUD_DEVELOPER_PLUGIN`):**
-  ```bash
-  # Default official plugin (https://github.com/google/skills/tree/main/plugins/cloud/google-cloud-developer):
-  export GOOGLE_CLOUD_DEVELOPER_PLUGIN=true
-  # Or point to a custom fork/branch/subdirectory:
-  export GOOGLE_CLOUD_DEVELOPER_PLUGIN="https://github.com/<org>/<repo>/tree/<branch>/plugins/cloud/google-cloud-developer"
-  ```
-  Stage 1 provisions a restricted `DEVELOPERKNOWLEDGE_API_KEY`, and `main` installs the plugin's skills into `skills_dir` (`/etc/google-cloud-task/skills`) and its rules into `~/.gemini/config/rules/`. You can also bundle local skills or plugins directly inside a task under `provision/skills/` or `provision/plugins/`, or pass `--skill <path-or-url>` on the `harbor run` CLI.
-- **MCP only:** set `GOOGLE_MCP_SERVERS=google-developer-knowledge` and pass `--mcp-config <task>/environment/mcp/google-developer-knowledge.json`.
-- **Both Plugin + MCP:** set both `GOOGLE_CLOUD_DEVELOPER_PLUGIN` and `GOOGLE_MCP_SERVERS` + `--mcp-config`.
+- **Neither (baseline):** leave `HARBOR_PLUGINS_DIR` and `GOOGLE_MCP_SERVERS` unset, and omit `--mcp-config` and `--skill`.
+- **Plugins only (`HARBOR_PLUGINS_DIR`):** point it at a host folder with one or more plugins (for example a local fork of `google-cloud-developer`). Stage 1 stages them as `/agent_handoff/plugins`, creates restricted keys for any `api_key_env` the plugins reference (such as `DEVELOPERKNOWLEDGE_API_KEY` for a plugin's own Developer Knowledge MCP server), and `main` installs them for agy, Claude Code and Codex. Plugins can also be bundled in a task under `provision/plugins/`; standalone skills under `provision/skills/` or with Harbor's `--skill <path-or-url>`.
+- **MCP only:** set `GOOGLE_MCP_SERVERS=google-developer-knowledge` and pass `--mcp-config <task>/environment/mcp/google-developer-knowledge.json` (`cloud_build_runner.py` derives `GOOGLE_MCP_SERVERS` from `--mcp-config`).
+- **Plugins + MCP:** both of the above. A plugin's own MCP server and a `--mcp-config` server can coexist under different names.
 - **Per-run extra instructions (`HARBOR_MORE_INSTRUCTIONS`):**
   ```bash
   export HARBOR_MORE_INSTRUCTIONS="Always use the retrieving-developer-knowledge skill and Developer Knowledge MCP server."

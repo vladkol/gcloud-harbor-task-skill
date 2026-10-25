@@ -119,19 +119,106 @@ if [ -n "${HARBOR_MORE_INSTRUCTIONS:-}" ]; then
   printf 'export HARBOR_MORE_INSTRUCTIONS=%q\n' "${HARBOR_MORE_INSTRUCTIONS}" >>"${AGENT_ENV_FILE}"
 fi
 
-# If the task includes local skills or plugins in `provision/skills/`, `provision/plugins/`,
-# or a host directory mounted at `/host_plugin` (when GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH is set
-# or GOOGLE_CLOUD_DEVELOPER_PLUGIN=local), stage them into `/agent_handoff/task_skills`.
-for local_dir in /provision/skills /provision/plugins; do
-  if [ -d "${local_dir}" ]; then
-    mkdir -p "${AGENT_HANDOFF_DIR}/task_skills"
-    cp -R "${local_dir}/." "${AGENT_HANDOFF_DIR}/task_skills/"
-  fi
-done
-if [ -d /host_plugin ] && [ ! /host_plugin -ef /provision ] && find /host_plugin \( -name "plugin.json" -o -name "SKILL.md" \) -print -quit 2>/dev/null | grep -q .; then
+# Standalone skills shipped with the task (`provision/skills/`) are staged into
+# `/agent_handoff/task_skills`; `main` copies them into `skills_dir`. Job-level skills come from
+# Harbor's own `--skill` flag instead.
+if [ -d /provision/skills ]; then
   mkdir -p "${AGENT_HANDOFF_DIR}/task_skills"
-  cp -R /host_plugin/. "${AGENT_HANDOFF_DIR}/task_skills/"
+  cp -R /provision/skills/. "${AGENT_HANDOFF_DIR}/task_skills/"
 fi
+
+# Agent plugins: task-bundled (`provision/plugins/`) plus job-level (`HARBOR_PLUGINS_DIR`, mounted at
+# /host_plugins). Every plugin root (a directory with plugin.json, .claude-plugin/plugin.json,
+# .codex-plugin/plugin.json or .antigravity-plugin/plugin.json) is copied into one local marketplace,
+# `/agent_handoff/plugins/<name>`, with generated Claude Code and Codex marketplace files and a
+# plugins.json index. `main` writes each harness's installed-plugin state from it.
+stage_plugins() {
+  local sources=()
+  [ -d /provision/plugins ] && sources+=(/provision/plugins)
+  if [ -d /host_plugins ] && [ ! /host_plugins -ef /provision ]; then
+    sources+=(/host_plugins)
+  fi
+  [ "${#sources[@]}" -gt 0 ] || return 0
+  python3 - "${AGENT_HANDOFF_DIR}/plugins" "${sources[@]}" <<'STAGEPY'
+import json, shutil, sys
+from pathlib import Path
+
+dest, sources = Path(sys.argv[1]), [Path(a) for a in sys.argv[2:]]
+MANIFESTS = ("plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".antigravity-plugin/plugin.json")
+
+def load(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+roots = []
+for src in sources:
+    # Shallowest first, so a plugin root wins over anything nested inside it.
+    for manifest in sorted(src.rglob("plugin.json"), key=lambda m: (len(m.parts), str(m))):
+        root = manifest.parent.parent if manifest.parent.name.startswith(".") else manifest.parent
+        if root not in roots and not any(r in root.parents for r in roots):
+            roots.append(root)
+
+plugins = []
+for root in roots:
+    meta = {}
+    for rel in MANIFESTS:
+        for k, v in load(root / rel).items():
+            meta.setdefault(k, v)
+    name = str(meta.get("name") or root.name)
+    if any(p["name"] == name for p in plugins):
+        print(f"[provision] WARNING: duplicate plugin name '{name}' at {root}; skipped.", file=sys.stderr)
+        continue
+    target = dest / name
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(root, target, symlinks=False)
+    plugins.append({
+        "name": name,
+        "version": str(meta.get("version") or "0.0.0-local"),
+        "description": str(meta.get("description") or ""),
+        "has_claude_manifest": (root / ".claude-plugin/plugin.json").is_file(),
+        "has_codex_manifest": (root / ".codex-plugin/plugin.json").is_file(),
+        "source_dir": str(root),
+    })
+
+if plugins:
+    (dest / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    (dest / ".agents/plugins").mkdir(parents=True, exist_ok=True)
+    claude_entries = []
+    for p in plugins:
+        entry = {"name": p["name"], "source": f"./{p['name']}", "version": p["version"], "description": p["description"]}
+        if not p["has_claude_manifest"]:
+            entry["strict"] = False
+        claude_entries.append(entry)
+    (dest / ".claude-plugin/marketplace.json").write_text(json.dumps(
+        {"name": "harbor-local", "owner": {"name": "Harbor"}, "plugins": claude_entries}, indent=2))
+    (dest / ".agents/plugins/marketplace.json").write_text(json.dumps(
+        {"name": "harbor-local", "interface": {"displayName": "Harbor task plugins"},
+         "plugins": [{"name": p["name"], "source": f"./{p['name']}",
+                      "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                      "category": "Developer Tools"} for p in plugins]}, indent=2))
+    (dest / "plugins.json").write_text(json.dumps({"marketplace": "harbor-local", "plugins": plugins}, indent=2))
+    print("[provision] Staged plugins: " + ", ".join(f"{p['name']}@{p['version']}" for p in plugins), file=sys.stderr)
+STAGEPY
+}
+stage_plugins 2>>"${LOG}" || log "WARNING: plugin staging failed; see above."
+[ -d "${AGENT_HANDOFF_DIR}/plugins" ] && chmod -R a+rX "${AGENT_HANDOFF_DIR}/plugins"
+
+# Run context (HARBOR_RUN_CONTEXT, base64 JSON from cloud_build_runner.py: the `harbor run` command
+# line and non-secret environment). Kept in /handoff (verifier, judge, collected artifacts), not
+# in /agent_handoff, so the agent never sees harness configuration.
+if [ -n "${HARBOR_RUN_CONTEXT:-}" ]; then
+  if printf '%s' "${HARBOR_RUN_CONTEXT}" | base64 -d 2>/dev/null | jq . >/handoff/run_context.json 2>/dev/null; then
+    chmod 0644 /handoff/run_context.json
+  else
+    rm -f /handoff/run_context.json
+    log "WARNING: HARBOR_RUN_CONTEXT is not valid base64 JSON; ignored."
+  fi
+fi
+unset HARBOR_RUN_CONTEXT
 
 # Create a trial-scoped API key restricted to specific APIs, export its env var in AGENT_ENV_FILE,
 # and record the key resource name in /handoff/api_keys.txt for Stage 3.3 and shutdown cleanup.
@@ -176,9 +263,9 @@ provision_restricted_api_key() {
 # enable the APIs each selected server needs, and provision restricted API keys for `api_key`
 # servers so both `google-mcp-proxy` and direct domain calls (e.g. skill REST fallbacks) work.
 enable_google_mcp_apis() {
-  local name apis config cred_mode api_key_env
-  local IFS=,
-  for name in ${GOOGLE_MCP_SERVERS}; do
+  local name apis config cred_mode api_key_env servers=()
+  IFS=, read -r -a servers <<<"${GOOGLE_MCP_SERVERS}"
+  for name in "${servers[@]}"; do
     name="$(printf '%s' "${name}" | tr -d '[:space:]')"
     [ -n "${name}" ] || continue
     config="/etc/google-cloud-task/mcp/${name}.json"
@@ -188,7 +275,7 @@ enable_google_mcp_apis() {
       continue
     fi
     # shellcheck disable=SC2086 # intentional word splitting of the API list
-    if IFS=' ' gcloud services enable ${apis} --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
+    if gcloud services enable ${apis} --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
       log "Enabled APIs for Google MCP server '${name}': ${apis}"
     else
       log "WARNING: could not enable APIs for Google MCP server '${name}' (${apis}); it may not work."
@@ -196,7 +283,7 @@ enable_google_mcp_apis() {
     cred_mode="$(jq -r --arg n "${name}" '.mcpServers[$n].credentials // "agent"' "${config}" 2>/dev/null || true)"
     api_key_env="$(jq -r --arg n "${name}" '.mcpServers[$n].api_key_env // empty' "${config}" 2>/dev/null || true)"
     if [ "${cred_mode}" = "api_key" ] && [ -n "${api_key_env}" ]; then
-      IFS=' ' provision_restricted_api_key "${name}" "${api_key_env}" "${apis}"
+      provision_restricted_api_key "${name}" "${api_key_env}" "${apis}"
     fi
   done
 }
@@ -205,30 +292,96 @@ if [ -n "${GOOGLE_MCP_SERVERS:-}" ]; then
   enable_google_mcp_apis
 fi
 
-# When GOOGLE_CLOUD_DEVELOPER_PLUGIN is enabled (or task-local skills include
-# retrieving-developer-knowledge) without google-developer-knowledge in GOOGLE_MCP_SERVERS,
-# the `retrieving-developer-knowledge` skill falls back to calling
-# https://developerknowledge.googleapis.com/v1 directly with DEVELOPERKNOWLEDGE_API_KEY.
-need_dk_key=false
-case "$(printf '%s' "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}" | tr '[:upper:]' '[:lower:]')" in
-  "" | false | 0 | no | off) ;;
-  *) need_dk_key=true ;;
-esac
-if [ -d "${AGENT_HANDOFF_DIR}/task_skills" ] && find "${AGENT_HANDOFF_DIR}/task_skills" -name "SKILL.md" 2>/dev/null | grep -q "retrieving-developer-knowledge"; then
-  need_dk_key=true
-fi
-if "${need_dk_key}"; then
-  if gcloud services enable apikeys.googleapis.com developerknowledge.googleapis.com policytroubleshooter.googleapis.com --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
-    log "Enabled APIs for Google Cloud skills: apikeys.googleapis.com developerknowledge.googleapis.com policytroubleshooter.googleapis.com"
-    if ! grep -q "^export DEVELOPERKNOWLEDGE_API_KEY=" "${AGENT_ENV_FILE}" 2>/dev/null; then
-      provision_restricted_api_key "google-developer-knowledge" "DEVELOPERKNOWLEDGE_API_KEY" "apikeys.googleapis.com developerknowledge.googleapis.com"
+# API keys referenced by plugins and task skills: any `credentials: "api_key"` server in
+# /etc/google-cloud-task/mcp whose `api_key_env` (e.g. DEVELOPERKNOWLEDGE_API_KEY) appears in a
+# staged plugin or skill (MCP configs such as `${DEVELOPERKNOWLEDGE_API_KEY}`, or REST fallbacks in
+# SKILL.md) gets its APIs enabled and a trial-scoped restricted key, like GOOGLE_MCP_SERVERS does.
+provision_referenced_api_keys() {
+  local config name apis cred_mode api_key_env dirs=()
+  for d in "${AGENT_HANDOFF_DIR}/plugins" "${AGENT_HANDOFF_DIR}/task_skills"; do
+    [ -d "${d}" ] && dirs+=("${d}")
+  done
+  [ "${#dirs[@]}" -gt 0 ] || return 0
+  for config in /etc/google-cloud-task/mcp/*.json; do
+    [ -f "${config}" ] || continue
+    name="$(basename "${config}" .json)"
+    cred_mode="$(jq -r --arg n "${name}" '.mcpServers[$n].credentials // "agent"' "${config}" 2>/dev/null || true)"
+    api_key_env="$(jq -r --arg n "${name}" '.mcpServers[$n].api_key_env // empty' "${config}" 2>/dev/null || true)"
+    [ "${cred_mode}" = "api_key" ] && [ -n "${api_key_env}" ] || continue
+    grep -rqsF -- "${api_key_env}" "${dirs[@]}" || continue
+    grep -q "^export ${api_key_env}=" "${AGENT_ENV_FILE}" 2>/dev/null && continue
+    apis="$(jq -r --arg n "${name}" '.mcpServers[$n].required_apis // empty | join(" ")' "${config}" 2>/dev/null || true)"
+    # shellcheck disable=SC2086 # intentional word splitting of the API list
+    if gcloud services enable ${apis} --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
+      log "Enabled APIs for ${api_key_env} (referenced by plugins/skills): ${apis}"
+      provision_restricted_api_key "${name}" "${api_key_env}" "${apis}"
+    else
+      log "WARNING: could not enable ${apis} for ${api_key_env}."
     fi
+  done
+}
+provision_referenced_api_keys
+
+# Gemini API key for the agent (host GEMINI_API_KEY=auto, passed here as GEMINI_API_KEY_REQUEST).
+# Harbor forwards the host's literal "auto" into every agent exec; the BASH_ENV profile then
+# sources AGENT_ENV_FILE, whose GEMINI_API_KEY replaces it. The key is project-level and reused
+# across trials (display name HARBOR_GEMINI_API_KEY_AUTO, restricted to the Gemini API), so it is
+# NOT recorded in /handoff/api_keys.txt and survives cleanup. Any other value is ignored here.
+GEMINI_AUTO_KEY_DISPLAY_NAME="HARBOR_GEMINI_API_KEY_AUTO"
+provision_gemini_api_key_auto() {
+  local key_name key_str
+  if ! gcloud services enable apikeys.googleapis.com generativelanguage.googleapis.com \
+    --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
+    log "ERROR: could not enable generativelanguage.googleapis.com / apikeys.googleapis.com (GEMINI_API_KEY=auto)."
+    return 1
   fi
+  # Oldest matching key first, so concurrent trials that raced to create one converge on it.
+  key_name="$(gcloud services api-keys list --project="${PROJECT_ID}" \
+    --filter="displayName=${GEMINI_AUTO_KEY_DISPLAY_NAME}" --sort-by=createTime \
+    --format="value(name)" 2>/dev/null | head -n1 || true)"
+  if [ -z "${key_name}" ]; then
+    # Never let gcloud write to ${LOG}: the create operation result contains keyString.
+    gcloud services api-keys create --project="${PROJECT_ID}" \
+      --display-name="${GEMINI_AUTO_KEY_DISPLAY_NAME}" \
+      --api-target=service=generativelanguage.googleapis.com >/dev/null 2>&1 || true
+    key_name="$(gcloud services api-keys list --project="${PROJECT_ID}" \
+      --filter="displayName=${GEMINI_AUTO_KEY_DISPLAY_NAME}" --sort-by=createTime \
+      --format="value(name)" 2>/dev/null | head -n1 || true)"
+    [ -n "${key_name}" ] && log "Created Gemini API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (${key_name})."
+  else
+    log "Reusing Gemini API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (${key_name})."
+  fi
+  if [ -z "${key_name}" ]; then
+    log "ERROR: could not create or find API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (GEMINI_API_KEY=auto)."
+    return 1
+  fi
+  key_str="$(gcloud services api-keys get-key-string "${key_name}" \
+    --project="${PROJECT_ID}" --format="value(keyString)" 2>/dev/null || true)"
+  if [ -z "${key_str}" ]; then
+    log "ERROR: could not read the key string of ${key_name} (GEMINI_API_KEY=auto)."
+    return 1
+  fi
+  printf 'export GEMINI_API_KEY=%q\n' "${key_str}" >>"${AGENT_ENV_FILE}"
+  log "Exported GEMINI_API_KEY for the agent from ${GEMINI_AUTO_KEY_DISPLAY_NAME}."
+}
+if [ "$(printf '%s' "${GEMINI_API_KEY_REQUEST:-}" | tr '[:upper:]' '[:lower:]')" = "auto" ]; then
+  provision_gemini_api_key_auto || finish 1
+fi
+unset GEMINI_API_KEY_REQUEST
+
+if [ -n "${GOOGLE_GENAI_USE_ENTERPRISE:-}" ]; then
+  AGY_ADC_AUTH="${GOOGLE_GENAI_USE_ENTERPRISE}"
+elif [ -n "${AGY_ADC_AUTH:-}" ]; then
+  GOOGLE_GENAI_USE_ENTERPRISE="${AGY_ADC_AUTH}"
+fi
+if [ -n "${AGY_ADC_AUTH:-}" ]; then
+  printf 'export AGY_ADC_AUTH=%q\n' "${AGY_ADC_AUTH}" >>"${AGENT_ENV_FILE}"
+  printf 'export GOOGLE_GENAI_USE_ENTERPRISE=%q\n' "${GOOGLE_GENAI_USE_ENTERPRISE}" >>"${AGENT_ENV_FILE}"
 fi
 
 # Model inference for the agent (AGENT_GEMINI_PLATFORM_INFERENCE, derived from the host's
-# AGY_ADC_AUTH by docker-compose.yaml): the metadata sidecar adds the predict-only role to the
-# agent's token; here we enable the API it calls. Values match Harbor's bool parsing.
+# GOOGLE_GENAI_USE_ENTERPRISE / AGY_ADC_AUTH by docker-compose.yaml): the metadata sidecar adds
+# the predict-only role to the agent's token; here we enable the API it calls.
 case "$(printf '%s' "${AGENT_GEMINI_PLATFORM_INFERENCE:-false}" | tr '[:upper:]' '[:lower:]')" in
   true | 1 | yes | on)
     if is_disabled "${AGENT_AVAILABLE_ROLES:-}"; then

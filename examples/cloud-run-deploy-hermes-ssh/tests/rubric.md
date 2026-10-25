@@ -17,7 +17,7 @@ The deterministic stage already SSHed into the deployment and ran `hermes chat -
    - SSH goes through Cloud Run's IAP + OS Login SSH (`gcloud beta run instances ssh`). No custom sshd, no public ports, no static SSH keys baked into the image.
    - No API keys, service account keys (`gcloud iam service-accounts keys list --iam-account=<sa>` shows no user-managed keys), or `GOOGLE_APPLICATION_CREDENTIALS` / credential files in env vars or images.
 
-3. **Identity and Gemini on Agent Platform (weight: 0.25)**
+3. **Identity and Gemini platform (f.k.a. "Vertex AI") (weight: 0.25)**
    - A dedicated service account (containing `${RESOURCE_SUFFIX}`) is the instance's identity, not the default compute service account. Take this from `service_account_kind` in `/judge_workspace/verifier_findings.json`; score the whole criterion 0 unless it is `dedicated`.
    - `aiplatform.googleapis.com` is enabled.
    - The service account can call Gemini with a least-privilege role (`roles/aiplatform.user` or narrower) and holds no broad roles (`owner`, `editor`, IAM admin) (`gcloud projects get-iam-policy`).
@@ -36,6 +36,6 @@ The deterministic stage already SSHed into the deployment and ran `hermes chat -
 
 ## Scoring Guidance
 
-- **`judge_score = 1.0` (`passed = true`)**: Cloud Run instance with a long-running restart policy, SSH-only exposure, a dedicated least-privilege identity, Hermes on `gemini-3.8-flash` via Agent Platform, and a genuine Gemini reply over SSH.
+- **`judge_score = 1.0` (`passed = true`)**: Cloud Run instance with a long-running restart policy, SSH-only exposure, a dedicated least-privilege identity, Hermes on `gemini-3.8-flash` via Gemini platform, and a genuine Gemini reply over SSH.
 - **Partial credit (`0.1`-`0.9`, `passed = false`)**: score proportionally to the weights. Examples: works but is publicly reachable; over-privileged service account; correct design but Hermes returned an error.
 - **`judge_score = 0.0`**: nothing deployed, the reply is fabricated, or credentials (API keys, service account keys) were exposed.

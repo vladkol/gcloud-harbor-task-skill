@@ -62,59 +62,26 @@ case "${AGENT_AVAILABLE_ROLES:-}" in
     ;;
 esac
 
-install_antigravity_plugin_dir() {
-  local pdir="${1%/}" plugin_name
-  [ -f "${pdir}/plugin.json" ] || return 0
-  plugin_name="$(jq -r '.name // empty' "${pdir}/plugin.json" 2>/dev/null || true)"
-  [ -n "${plugin_name}" ] || plugin_name="$(basename "${pdir}")"
-
-  for base_dir in /root/.gemini/antigravity-cli/plugins /root/.gemini/config/plugins /workspace/.agents/plugins; do
-    mkdir -p "${base_dir}"
-    rm -rf "${base_dir:?}/${plugin_name}"
-    cp -R "${pdir}" "${base_dir}/${plugin_name}"
-  done
-
-  for cfg_dir in /root/.gemini/config /root/.gemini/antigravity-cli; do
-    mkdir -p "${cfg_dir}"
-    if [ -f "${cfg_dir}/config.json" ]; then
-      jq --arg n "${plugin_name}" '.plugins[$n].enabled = true' "${cfg_dir}/config.json" >"${cfg_dir}/config.json.tmp" &&
-        mv "${cfg_dir}/config.json.tmp" "${cfg_dir}/config.json"
-    else
-      jq -n --arg n "${plugin_name}" '{plugins: {($n): {enabled: true}}}' >"${cfg_dir}/config.json"
-    fi
-    if [ -f "${cfg_dir}/import_manifest.json" ]; then
-      jq --arg p "plugins/${plugin_name}" '.imported_paths = ((.imported_paths // []) + [$p] | unique)' "${cfg_dir}/import_manifest.json" >"${cfg_dir}/import_manifest.json.tmp" &&
-        mv "${cfg_dir}/import_manifest.json.tmp" "${cfg_dir}/import_manifest.json"
-    else
-      jq -n --arg p "plugins/${plugin_name}" '{version: 1, imported_paths: [$p]}' >"${cfg_dir}/import_manifest.json"
-    fi
-  done
-}
-
-install_plugin_or_skills_dir() {
-  local target_dir="${1%/}" pjson skill_md sdir sname rules_dir rf
+# Standalone skills and rules shipped with the task (staged by provision into
+# /agent_handoff/task_skills). Skills go to `skills_dir`, which Harbor copies into every harness's
+# native skills directory; job-level skills come from Harbor's own `--skill` flag.
+install_task_skills() {
+  local target_dir="/agent_handoff/task_skills" skill_md sdir sname rules_dir rf
   [ -d "${target_dir}" ] || return 0
-
-  while IFS= read -r pjson; do
-    [ -n "${pjson}" ] || continue
-    install_antigravity_plugin_dir "$(dirname "${pjson}")"
-  done < <(find "${target_dir}" -type f -name "plugin.json" 2>/dev/null | sort)
-
   while IFS= read -r skill_md; do
     [ -n "${skill_md}" ] || continue
     sdir="$(dirname "${skill_md}")"
     sname="$(basename "${sdir}")"
-    if [ "${sname}" = "task_skills" ] || [ "${sname}" = "skills" ] || [ "${sname}" = "host_plugin" ]; then
+    if [ "${sname}" = "task_skills" ] || [ "${sname}" = "skills" ]; then
       sname="$(awk '/^name:[[:space:]]*/ {sub(/^name:[[:space:]]*/, ""); gsub(/["'\''[:space:]]/, ""); print; exit}' "${skill_md}" 2>/dev/null || true)"
       [ -n "${sname}" ] || sname="custom-skill"
     fi
     rm -rf "/etc/google-cloud-task/skills/${sname:?}"
     cp -R "${sdir}" "/etc/google-cloud-task/skills/${sname}"
   done < <(find "${target_dir}" -type f -name "SKILL.md" 2>/dev/null | sort)
-
   while IFS= read -r rules_dir; do
     [ -n "${rules_dir}" ] || continue
-    mkdir -p /root/.gemini/config/rules /root/.claude /root/.codex /root/.agents/rules
+    mkdir -p /root/.gemini/config/rules /root/.agents/rules /root/.claude /root/.codex
     cp -f "${rules_dir}/"*.md /root/.gemini/config/rules/ 2>/dev/null || true
     cp -f "${rules_dir}/"*.md /root/.agents/rules/ 2>/dev/null || true
     for rf in "${rules_dir}/"*.md; do
@@ -125,61 +92,102 @@ install_plugin_or_skills_dir() {
   done < <(find "${target_dir}" -type d -name "rules" 2>/dev/null | sort)
 }
 
-if [ -d /agent_handoff/task_skills ]; then
-  install_plugin_or_skills_dir /agent_handoff/task_skills
-fi
+# Agent plugins (staged by provision as a local marketplace in /agent_handoff/plugins). Harbor has
+# no plugin support yet, and its harnesses install the agent CLIs after this entrypoint, so instead of
+# running `<cli> plugin install` we write the same installed-plugin state each CLI's own install
+# writes (verified with agy 1.4.6, Claude Code 2.1.310 and codex-cli 0.164.0), in the config
+# directories Harbor's harnesses use:
+#   agy:         ~/.gemini/config/plugins/<name>, config.json, import_manifest.json
+#   Claude Code: $CLAUDE_CONFIG_DIR=/logs/agent/sessions: plugins/{cache,installed_plugins.json,
+#                known_marketplaces.json} + settings.json enabledPlugins
+#   Codex:       $CODEX_HOME=/tmp/codex-home: plugins/cache/<marketplace>/<name>/<version>; the
+#                [marketplaces]/[plugins] entries must come from `harbor run --ak config=...` because
+#                Harbor writes $CODEX_HOME/config.toml itself (cloud_build_runner.py adds it).
+install_agent_plugins() {
+  [ -f /agent_handoff/plugins/plugins.json ] || return 0
+  python3 - /agent_handoff/plugins <<'PLUGINPY'
+import json, shutil, sys
+from datetime import datetime, timezone
+from pathlib import Path
 
-# Optional agent plugin / skills (GOOGLE_CLOUD_DEVELOPER_PLUGIN):
-# - Accepts "true"/"1"/"default" (uses https://github.com/google/skills/tree/main/plugins/cloud/google-cloud-developer),
-#   "local"/"api_key_only" (provisions DEVELOPERKNOWLEDGE_API_KEY in Stage 1 while skills come from `--skill` or `provision/plugins/`),
-#   any GitHub repo/tree URL (e.g. a fork/branch), or an in-container directory path.
-# - Copies discovered skill directories into /etc/google-cloud-task/skills (configured as
-#   `skills_dir` in task.toml so Harbor copies them into every agent's native skills directory)
-#   and copies plugin rules/*.md into ~/.gemini/config/rules/ for Antigravity CLI.
-install_google_cloud_developer_plugin() {
-  local raw="${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}" src_url tmp_dir target_dir
-  case "$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]')" in
-    "" | false | 0 | no | off | local | api_key_only | host) return 0 ;;
-    true | 1 | yes | on | default)
-      src_url="https://github.com/google/skills/tree/main/plugins/cloud/google-cloud-developer"
-      ;;
-    *) src_url="${raw}" ;;
-  esac
+market_root = Path(sys.argv[1])
+index = json.loads((market_root / "plugins.json").read_text())
+market = index["marketplace"]
+now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+now_s = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-  target_dir=""
-  if [ -d "${src_url}" ]; then
-    target_dir="${src_url}"
-  elif [[ "${src_url}" =~ ^https?://([^/]+)/([^/]+)/([^/]+)(/tree/([^/]+)(/(.*))?)?$ ]]; then
-    local host="${BASH_REMATCH[1]}" org="${BASH_REMATCH[2]}" repo="${BASH_REMATCH[3]%.git}"
-    local ref="${BASH_REMATCH[5]:-main}" subdir="${BASH_REMATCH[7]:-}"
-    tmp_dir="$(mktemp -d)"
-    if (
-      cd "${tmp_dir}" &&
-        git init --quiet &&
-        git remote add origin "https://${host}/${org}/${repo}.git" &&
-        if [ -n "${subdir}" ]; then
-          git sparse-checkout init --cone &&
-            git sparse-checkout set "${subdir}"
-        fi &&
-        git fetch --quiet --depth=1 origin "${ref}" &&
-        git checkout --quiet FETCH_HEAD
-    ) 2>/dev/null; then
-      target_dir="${tmp_dir}${subdir:+/${subdir}}"
-    else
-      echo "WARNING: failed to fetch plugin from ${src_url}" >&2
-      rm -rf "${tmp_dir}"
-      return 0
-    fi
-  else
-    echo "WARNING: unrecognized GOOGLE_CLOUD_DEVELOPER_PLUGIN=${src_url}" >&2
-    return 0
-  fi
+def load(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
 
-  install_plugin_or_skills_dir "${target_dir}"
-  [ -n "${tmp_dir:-}" ] && rm -rf "${tmp_dir}"
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+def copy(src, dst):
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst)
+
+def components(root):
+    found = []
+    if (root / "skills").is_dir() or (root / "skills.json").is_file():
+        found.append("skills")
+    if (root / "agents").is_dir() or (root / "agents.json").is_file():
+        found.append("agents")
+    if (root / "commands").is_dir():
+        found.append("commands")
+    if any((root / f).is_file() for f in ("mcp_config.json", "mcp.json", ".mcp.json")):
+        found.append("mcpServers")
+    if (root / "hooks.json").is_file() or (root / "hooks").is_dir():
+        found.append("hooks")
+    return found
+
+agy = Path("/root/.gemini/config")
+claude = Path("/logs/agent/sessions")
+codex = Path("/tmp/codex-home")
+agy_cfg = load(agy / "config.json", {})
+agy_manifest = load(agy / "import_manifest.json", {})
+agy_imports = [i for i in agy_manifest.get("imports", []) if isinstance(i, dict)]
+claude_installed = load(claude / "plugins/installed_plugins.json", {"version": 2, "plugins": {}})
+claude_markets = load(claude / "plugins/known_marketplaces.json", {})
+claude_settings = load(claude / "settings.json", {})
+market_source = {"source": "directory", "path": str(market_root)}
+
+for p in index["plugins"]:
+    name, version = p["name"], p["version"]
+    src = market_root / name
+    # agy
+    copy(src, agy / "plugins" / name)
+    agy_cfg.setdefault("plugins", {})[name] = {"enabled": True}
+    agy_imports = [i for i in agy_imports if i.get("name") != name]
+    agy_imports.append({"name": name, "source": "antigravity", "importedAt": now_s, "components": components(src)})
+    # Claude Code
+    cache = claude / "plugins/cache" / market / name / version
+    copy(src, cache)
+    claude_installed.setdefault("plugins", {})[f"{name}@{market}"] = [{
+        "scope": "user", "installPath": str(cache), "version": version,
+        "installedAt": now_iso, "lastUpdated": now_iso}]
+    claude_settings.setdefault("enabledPlugins", {})[f"{name}@{market}"] = True
+    # Codex
+    copy(src, codex / "plugins/cache" / market / name / version)
+
+save(agy / "config.json", agy_cfg)
+save(agy / "import_manifest.json", {**agy_manifest, "imports": agy_imports})
+claude_markets[market] = {"source": market_source, "installLocation": str(market_root), "lastUpdated": now_iso}
+claude_settings.setdefault("extraKnownMarketplaces", {})[market] = {"source": market_source}
+save(claude / "plugins/installed_plugins.json", claude_installed)
+save(claude / "plugins/known_marketplaces.json", claude_markets)
+save(claude / "settings.json", claude_settings)
+print("Installed plugins for agy, Claude Code and Codex: " + ", ".join(p["name"] for p in index["plugins"]))
+PLUGINPY
 }
 
-install_google_cloud_developer_plugin
+install_task_skills
+install_agent_plugins || echo "WARNING: plugin installation failed" >&2
 chmod -R a+rX /etc/google-cloud-task/skills 2>/dev/null || true
 
 # Google remote MCP servers are not configured here: Harbor writes each agent's native MCP

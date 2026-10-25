@@ -258,6 +258,118 @@ class DotenvAndResolutionTests(unittest.TestCase):
         with self.assertRaises(cbr.ConfigError):
             cbr.resolve_worker_project(None, {}, gcloud)
 
+    def test_resolve_agy_auth_env(self) -> None:
+        # (case, harbor_args, env, expected (AGY_ADC_AUTH, GOOGLE_GENAI_USE_ENTERPRISE))
+        cases = [
+            (
+                "cli without key",
+                ["-a", "antigravity-cli"],
+                {},
+                ("true", "true"),
+            ),
+            (
+                "sdk without key",
+                ["--agent", "antigravity-sdk"],
+                {},
+                ("true", "true"),
+            ),
+            (
+                "agent=value form",
+                ["--agent=antigravity-cli"],
+                {},
+                ("true", "true"),
+            ),
+            (
+                "cli with key",
+                ["-a", "antigravity-cli"],
+                {"GEMINI_API_KEY": "k"},
+                (None, None),
+            ),
+            (
+                "cli with GOOGLE_API_KEY alias",
+                ["-a", "antigravity-cli"],
+                {"GOOGLE_API_KEY": "k"},
+                (None, None),
+            ),
+            (
+                "cli with empty key",
+                ["-a", "antigravity-cli"],
+                {"GEMINI_API_KEY": " "},
+                ("true", "true"),
+            ),
+            (
+                "cli with --ae key",
+                ["-a", "antigravity-cli", "--ae", "GEMINI_API_KEY=k"],
+                {},
+                (None, None),
+            ),
+            (
+                "other agent",
+                ["-a", "claude-code"],
+                {},
+                (None, None),
+            ),
+            (
+                "enterprise switch on any agent",
+                ["-a", "claude-code"],
+                {"GOOGLE_GENAI_USE_ENTERPRISE": "True"},
+                ("true", "true"),
+            ),
+            (
+                "enterprise true beats a key and explicit false",
+                ["-a", "antigravity-cli"],
+                {
+                    "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                    "AGY_ADC_AUTH": "false",
+                    "GEMINI_API_KEY": "k",
+                },
+                ("true", "true"),
+            ),
+            (
+                "enterprise false overrides AGY_ADC_AUTH and default",
+                ["-a", "antigravity-cli"],
+                {"GOOGLE_GENAI_USE_ENTERPRISE": "false"},
+                ("false", "false"),
+            ),
+            (
+                "explicit AGY_ADC_AUTH=true sets GOOGLE_GENAI_USE_ENTERPRISE=true",
+                ["-a", "antigravity-cli"],
+                {"AGY_ADC_AUTH": "yes", "GEMINI_API_KEY": "k"},
+                ("true", "true"),
+            ),
+            (
+                "explicit AGY_ADC_AUTH=false sets GOOGLE_GENAI_USE_ENTERPRISE=false",
+                ["-a", "antigravity-cli"],
+                {"AGY_ADC_AUTH": "false"},
+                ("false", "false"),
+            ),
+        ]
+        for name, harbor_args, env_map, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    cbr.resolve_agy_auth_env(harbor_args, env_map), expected
+                )
+                self.assertEqual(
+                    cbr.resolve_agy_adc_auth(harbor_args, env_map), expected[0]
+                )
+
+    def test_cloud_build_console_url(self) -> None:
+        cases = [
+            (
+                "regional",
+                ("c86a20ae-a4a1", "europe-west4", "worker-proj"),
+                "https://console.cloud.google.com/cloud-build/builds;region=europe-west4/c86a20ae-a4a1?project=worker-proj",
+            ),
+            (
+                "global fallback",
+                ("b1", "", "worker-proj"),
+                "https://console.cloud.google.com/cloud-build/builds;region=global/b1?project=worker-proj",
+            ),
+        ]
+        for name, args, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(cbr.cloud_build_console_url(*args), expected)
+
     def test_resolve_region_behaviors(self) -> None:
         # 1. Explicit CLI flag
         gcloud = FakeGcloud(config_values={"compute/region": "europe-west1"})
@@ -529,7 +641,7 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
             out_tar = root / "staged.tar.gz"
             staged = cbr.create_staged_archive(
                 task_path=task_dir,
-                plugin_host_path=plugin_dir,
+                plugin_paths=[plugin_dir],
                 skill_paths=[str(skill_dir), "https://github.com/org/repo"],
                 mcp_config_paths=[mcp_file],
                 trial_env={
@@ -606,7 +718,6 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
             out_tar = root / "staged.tar.gz"
             staged = cbr.create_staged_archive(
                 task_path=task_dir,
-                plugin_host_path=None,
                 skill_paths=[],
                 mcp_config_paths=[],
                 include_paths=[extra_dir],
@@ -634,31 +745,45 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
                 ".local/two-plugins/tasks/bq-task/__pycache__/mod.pyc", names
             )
 
-    def test_skill_and_plugin_folder_detection_and_wiring(self) -> None:
+    def _sample_task(self, root: pathlib.Path) -> pathlib.Path:
+        task_dir = root / "examples" / "sample-task"
+        task_dir.mkdir(parents=True)
+        (task_dir / "task.toml").write_text('name = "sample-task"\n', encoding="utf-8")
+        (task_dir / "instruction.md").write_text("# Sample\n", encoding="utf-8")
+        return task_dir
+
+    def _plugin_bundle(self, root: pathlib.Path) -> pathlib.Path:
+        # A marketplace-style folder: plugins/google-cloud with agy + Codex manifests.
+        bundle = root / ".local" / "two-plugins" / "argon"
+        plugin = bundle / "plugins" / "google-cloud"
+        (plugin / "skills" / "dk").mkdir(parents=True)
+        (plugin / ".codex-plugin").mkdir()
+        (plugin / "plugin.json").write_text(
+            '{"name": "google-cloud"}', encoding="utf-8"
+        )
+        (plugin / ".codex-plugin" / "plugin.json").write_text(
+            '{"name": "google-cloud", "version": "1.2.3"}', encoding="utf-8"
+        )
+        (plugin / "skills" / "dk" / "SKILL.md").write_text(
+            "---\nname: dk\n---\n# DK\n", encoding="utf-8"
+        )
+        return bundle
+
+    def _read_tar(self, out_tar: pathlib.Path) -> tuple[set[str], dict[str, Any], str]:
+        with tarfile.open(out_tar, "r:gz") as tf:
+            names = set(tf.getnames())
+            spec = json.loads(tf.extractfile(".trial_spec.json").read().decode("utf-8"))
+            step_sh = (
+                tf.extractfile(".cloudbuild_runner_step.sh").read().decode("utf-8")
+            )
+        return names, spec, step_sh
+
+    def test_skills_and_plugins_are_staged_separately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             (root / ".gitignore").write_text(".local/\n", encoding="utf-8")
-
-            task_dir = root / "examples" / "sample-task"
-            task_dir.mkdir(parents=True)
-            (task_dir / "task.toml").write_text(
-                'name = "sample-task"\n', encoding="utf-8"
-            )
-            (task_dir / "instruction.md").write_text("# Sample\n", encoding="utf-8")
-
-            # A nested plugin bundle passed via --skill (contains plugins/google-cloud/plugin.json)
-            argon_dir = root / ".local" / "two-plugins" / "argon"
-            (argon_dir / "plugins" / "google-cloud" / "skills" / "dk").mkdir(
-                parents=True
-            )
-            (argon_dir / "plugins" / "google-cloud" / "plugin.json").write_text(
-                '{"name": "google-cloud"}', encoding="utf-8"
-            )
-            (
-                argon_dir / "plugins" / "google-cloud" / "skills" / "dk" / "SKILL.md"
-            ).write_text("---\nname: dk\n---\n# DK\n", encoding="utf-8")
-
-            # A native skill directory passed via --skill
+            task_dir = self._sample_task(root)
+            bundle = self._plugin_bundle(root)
             native_skill = root / ".local" / "my-skill"
             native_skill.mkdir(parents=True)
             (native_skill / "SKILL.md").write_text("# Native Skill\n", encoding="utf-8")
@@ -666,48 +791,192 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
             out_tar = root / "staged.tar.gz"
             staged = cbr.create_staged_archive(
                 task_path=task_dir,
-                plugin_host_path=None,
-                skill_paths=[str(argon_dir), str(native_skill)],
+                plugin_paths=[bundle],
+                skill_paths=[str(native_skill)],
                 mcp_config_paths=[],
                 trial_env={},
                 output_tar_gz=out_tar,
                 workspace_root=root,
+                harbor_args=["-a", "antigravity-cli"],
             )
+            names, spec, step_sh = self._read_tar(out_tar)
 
-            # argon_dir is a plugin bundle: wired via remote_plugin_path / remote_plugin_paths,
-            # NOT passed as raw --skill to harbor run (which would fail Harbor's _find_skill_dirs)
-            self.assertEqual(
-                staged.remote_plugin_path, "/workspace/.local/two-plugins/argon"
-            )
-            self.assertEqual(staged.remote_skills, ["/workspace/.local/my-skill"])
+        self.assertEqual(
+            staged.remote_plugin_path, "/workspace/.local/two-plugins/argon"
+        )
+        self.assertEqual(staged.remote_skills, ["/workspace/.local/my-skill"])
+        self.assertEqual(
+            spec["remote_plugin_paths"], ["/workspace/.local/two-plugins/argon"]
+        )
+        self.assertIn(
+            ".local/two-plugins/argon/plugins/google-cloud/plugin.json", names
+        )
+        self.assertIn(".local/my-skill/SKILL.md", names)
+        self.assertEqual(
+            spec["harbor_args"][-2:], ["--skill", "/workspace/.local/my-skill"]
+        )
+        self.assertNotIn("/workspace/.local/two-plugins/argon", spec["harbor_args"])
+        # Not a Codex run: no generated Codex plugin config.
+        self.assertNotIn(".harbor_codex_plugins.toml", names)
+        self.assertIn('export HARBOR_PLUGINS_DIR="${PLUGIN_HOST_DIR}"', step_sh)
+        self.assertNotIn("GOOGLE_CLOUD_DEVELOPER_PLUGIN", step_sh)
+        self.assertIn(
+            'tail -n +1 -F "${EFFECTIVE_WS}/jobs/${BUILD_ID}/job.log"', step_sh
+        )
 
-            with tarfile.open(out_tar, "r:gz") as tf:
-                names = set(tf.getnames())
-                spec = json.loads(
-                    tf.extractfile(".trial_spec.json").read().decode("utf-8")
+    def test_plugin_bundle_passed_as_skill_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            task_dir = self._sample_task(root)
+            bundle = self._plugin_bundle(root)
+            with self.assertRaisesRegex(cbr.ConfigError, "--plugin"):
+                cbr.create_staged_archive(
+                    task_path=task_dir,
+                    skill_paths=[str(bundle)],
+                    mcp_config_paths=[],
+                    trial_env={},
+                    output_tar_gz=root / "staged.tar.gz",
+                    workspace_root=root,
                 )
-                step_sh = (
-                    tf.extractfile(".cloudbuild_runner_step.sh").read().decode("utf-8")
-                )
 
-            self.assertIn(
-                'tail -n +1 -F "${EFFECTIVE_WS}/jobs/${BUILD_ID}/job.log"', step_sh
+    def test_find_plugins_reads_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bundle = self._plugin_bundle(root)
+            saas = root / "saas"
+            saas.mkdir()
+            (saas / "plugin.json").write_text(
+                '{"name": "google-cloud-express"}', encoding="utf-8"
             )
-            self.assertIn("JOB_LOG_TAIL_PID", step_sh)
-            self.assertIn(
-                ".local/two-plugins/argon/plugins/google-cloud/plugin.json", names
-            )
-            self.assertIn(".local/my-skill/SKILL.md", names)
-            self.assertEqual(
-                spec["remote_plugin_paths"],
-                [
-                    "/workspace/.local/two-plugins/argon",
-                    "/workspace/.local/my-skill",
+            found = cbr.find_plugins([bundle, saas])
+        self.assertEqual(
+            [(p.name, p.version) for p in found],
+            [("google-cloud", "1.2.3"), ("google-cloud-express", "0.0.0-local")],
+        )
+
+    def test_codex_runs_get_generated_plugin_config(self) -> None:
+        cases = [
+            ("codex run", ["-a", "codex"], True),
+            (
+                "codex with explicit config",
+                ["-a", "codex", "--ak", "config=/x.toml"],
+                False,
+            ),
+            ("agy run", ["-a", "antigravity-cli"], False),
+        ]
+        for name, harbor_args, expect_config in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                task_dir = self._sample_task(root)
+                bundle = self._plugin_bundle(root)
+                out_tar = root / "staged.tar.gz"
+                cbr.create_staged_archive(
+                    task_path=task_dir,
+                    plugin_paths=[bundle],
+                    skill_paths=[],
+                    mcp_config_paths=[],
+                    trial_env={},
+                    output_tar_gz=out_tar,
+                    workspace_root=root,
+                    harbor_args=harbor_args,
+                )
+                with tarfile.open(out_tar, "r:gz") as tf:
+                    names = set(tf.getnames())
+                    spec = json.loads(tf.extractfile(".trial_spec.json").read())
+                    toml = (
+                        tf.extractfile(".harbor_codex_plugins.toml")
+                        .read()
+                        .decode("utf-8")
+                        if ".harbor_codex_plugins.toml" in names
+                        else ""
+                    )
+                generated = "config=/workspace/.harbor_codex_plugins.toml"
+                self.assertEqual(generated in spec["harbor_args"], expect_config)
+                if expect_config:
+                    self.assertIn("[marketplaces.harbor-local]", toml)
+                    self.assertIn('source = "/agent_handoff/plugins"', toml)
+                    self.assertIn('[plugins."google-cloud@harbor-local"]', toml)
+
+    def test_local_binary_path_is_staged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / ".gitignore").write_text(".local/\n", encoding="utf-8")
+            task_dir = self._sample_task(root)
+            binary = root / ".local" / "agy-patched" / "agy"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"ELF")
+            out_tar = root / "staged.tar.gz"
+            cbr.create_staged_archive(
+                task_path=task_dir,
+                skill_paths=[],
+                mcp_config_paths=[],
+                trial_env={},
+                output_tar_gz=out_tar,
+                workspace_root=root,
+                harbor_args=[
+                    "-a",
+                    "antigravity-cli",
+                    "--ak",
+                    "binary_path=.local/agy-patched/agy",
                 ],
             )
-            self.assertIn("--skill", spec["harbor_args"])
-            self.assertIn("/workspace/.local/my-skill", spec["harbor_args"])
-            self.assertNotIn("/workspace/.local/two-plugins/argon", spec["harbor_args"])
+            names, spec, _ = self._read_tar(out_tar)
+        self.assertIn(".local/agy-patched/agy", names)
+        self.assertIn(
+            "binary_path=/workspace/.local/agy-patched/agy", spec["harbor_args"]
+        )
+
+    def test_derive_google_mcp_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            a = root / "a.json"
+            a.write_text(
+                '{"mcpServers": {"google-developer-knowledge": {}}}', encoding="utf-8"
+            )
+            b = root / "b.json"
+            b.write_text(
+                '{"mcpServers": {"bigquery": {}, "google-developer-knowledge": {}}}',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cbr.derive_google_mcp_servers([a, b]),
+                "google-developer-knowledge,bigquery",
+            )
+            self.assertEqual(cbr.derive_google_mcp_servers([]), "")
+
+    def test_run_context_redacts_secrets(self) -> None:
+        env = {
+            "AGY_ADC_AUTH": "true",
+            "GEMINI_API_KEY": "auto",
+            "OPENAI_API_KEY": "sk-secret",
+            "GOOGLE_ADC_JSON": '{"refresh_token": "x"}',
+            "GOOGLE_CLOUD_PROJECT": "sandbox-1",
+            "JUDGE_MODEL": "gemini-4-argon",
+            "HARBOR_RUN_CONTEXT": "ignored",
+            "PATH": "/usr/bin",
+        }
+        argv = [
+            "harbor",
+            "run",
+            "-a",
+            "codex",
+            "--ae",
+            "OPENAI_API_KEY=sk-secret",
+            "--ae",
+            "FOO=bar",
+        ]
+        ctx = cbr.build_run_context(argv, env, extra={"cloud_build_id": "b1"})
+        self.assertEqual(ctx["env"]["AGY_ADC_AUTH"], "true")
+        self.assertEqual(ctx["env"]["GEMINI_API_KEY"], "auto")
+        self.assertEqual(ctx["env"]["OPENAI_API_KEY"], "[REDACTED]")
+        self.assertEqual(ctx["env"]["GOOGLE_ADC_JSON"], "[REDACTED]")
+        self.assertEqual(ctx["env"]["GOOGLE_CLOUD_PROJECT"], "sandbox-1")
+        self.assertNotIn("HARBOR_RUN_CONTEXT", ctx["env"])
+        self.assertNotIn("PATH", ctx["env"])
+        self.assertIn("OPENAI_API_KEY=[REDACTED]", ctx["harbor_command"])
+        self.assertIn("FOO=bar", ctx["harbor_command"])
+        self.assertNotIn("sk-secret", json.dumps(ctx))
+        self.assertEqual(ctx["cloud_build_id"], "b1")
 
     def test_cloudbuild_config_machine_type_validation_and_proto_parsing(self) -> None:
         # 1. Default CLI and config machine_type must be E2_HIGHCPU_8
@@ -946,7 +1215,7 @@ class SchedulerAndAssemblyTests(unittest.TestCase):
             self.assertEqual(stats["n_output_tokens"], 500)
             self.assertAlmostEqual(stats["cost_usd"], 0.15)
 
-            eval_stats = stats["evals"]["antigravity-cli__gemini-3.8-flash__adhoc"]
+            eval_stats = stats["evals"]["antigravity-cli__gemini-4-argon__adhoc"]
             self.assertEqual(eval_stats["n_trials"], 2)
             metrics = eval_stats["metrics"][0]
             self.assertAlmostEqual(metrics["reward"], 0.5)
@@ -1097,7 +1366,7 @@ class SchedulerAndAssemblyTests(unittest.TestCase):
                     "agents": [
                         {
                             "name": "antigravity-cli",
-                            "model_name": "google/gemini-3.8-flash",
+                            "model_name": "google/gemini-4-argon",
                         }
                     ],
                     "tasks": [{"path": "examples/sample-task"}],
@@ -1141,7 +1410,7 @@ class SchedulerAndAssemblyTests(unittest.TestCase):
             "trials_dir": str(job_dir),
             "agent": {
                 "name": "antigravity-cli",
-                "model_name": "google/gemini-3.8-flash",
+                "model_name": "google/gemini-4-argon",
             },
             "environment": {"type": "docker"},
             "verifier": {"disable": False},
@@ -1162,7 +1431,7 @@ class SchedulerAndAssemblyTests(unittest.TestCase):
             "agent_info": {
                 "name": "antigravity-cli",
                 "version": "1.4.4",
-                "model_info": {"name": "gemini-3.8-flash", "provider": "google"},
+                "model_info": {"name": "gemini-4-argon", "provider": "google"},
             },
             "agent_result": {
                 "n_input_tokens": n_input,

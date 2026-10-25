@@ -17,18 +17,21 @@
 | `GOOGLE_CLOUD_LOCATION` | no | Default `global` |
 | `GOOGLE_TASK_RUNNER_SA` | no | Trial identity. Defaults to `auto`: the `metadata` sidecar creates (if missing) `harbor-task-runner@<project>.iam.gserviceaccount.com`, grants it `roles/editor`, `roles/iam.securityAdmin`, `roles/storage.admin`, `roles/iap.tunnelResourceAccessor` and `roles/aiplatform.user`, grants the ADC principal `roles/iam.serviceAccountTokenCreator` on it, waits for newly added project permissions to propagate, and then mints **all** tokens (every stage, cleanup, MCP proxy) by impersonating it. They are still downscoped per stage. An email uses an existing service account without bootstrapping it; `none` uses the host ADC directly. Because `auto` runs as a project-local service account, OS Login (Cloud Run / Compute SSH) and `apikeys.googleapis.com` work even when the host ADC user is outside the project's organization or uses `gcloud`'s shared OAuth client. The account is persistent: task cleanup never deletes it |
 | `GOOGLE_MCP_SERVERS` | no | Enables Google remote MCP servers; use it together with `--mcp-config` (see `google-mcp.md`) |
-| `GOOGLE_CLOUD_DEVELOPER_PLUGIN` | no | Enables the `google-cloud-developer` plugin (`true` for the official repo, or a custom GitHub tree URL / fork). Also provisions a restricted `DEVELOPERKNOWLEDGE_API_KEY` |
+| `HARBOR_PLUGINS_DIR` | no | Host folder with one or more agent plugins (folders with `plugin.json`, `.claude-plugin/plugin.json` or `.codex-plugin/plugin.json`), mounted into `provision` and installed for agy, Claude Code and Codex. API keys the plugins reference (e.g. `DEVELOPERKNOWLEDGE_API_KEY`) are provisioned automatically. For `-a codex`, also pass `--ak config=<toml>` enabling `[marketplaces.harbor-local]` (`source = "/agent_handoff/plugins"`) and `[plugins."<name>@harbor-local"]`; `cloud_build_runner.py` does this for you |
+| `HARBOR_RUN_CONTEXT` | no | Base64 JSON with the `harbor run` command line and non-secret env, saved to `/handoff/run_context.json`, `/logs/verifier/run_context.json`, and the judge's reports. `cloud_build_runner.py` sets it for every build |
 | `HARBOR_MORE_INSTRUCTIONS` | no | Extra instructions passed to the agent via `$HARBOR_MORE_INSTRUCTIONS` and `/workspace/resources.txt` (e.g. `"Always use the retrieving-developer-knowledge skill."`) |
-| `AGY_ADC_AUTH=true` | for `-a antigravity-cli` | Read by Harbor's Antigravity CLI harness on the host: `agy` authenticates with ADC, which inside `main` is the agent's own downscoped token from the metadata sidecar. No API key involved. Also the default for `AGENT_GEMINI_PLATFORM_INFERENCE` |
-| `AGENT_GEMINI_PLATFORM_INFERENCE` | no | Defaults to `AGY_ADC_AUTH`, else `false`. When true, Stage 1 enables `aiplatform.googleapis.com` and the agent's token gets `inRole:roles/aiplatform.rapidevalServiceAgent` (only `aiplatform.endpoints.predict`). Set it explicitly for other agents that call Gemini Enterprise Agent Platform (Vertex AI) with ADC. Can't be combined with `AGENT_AVAILABLE_ROLES=none` |
-| `JUDGE_MODEL` / `JUDGE_THINKING_LEVEL` | no | Judge model (default `gemini-3.8-flash`) and thinking level (default `low`) |
+| `AGY_ADC_AUTH=true` / `GOOGLE_GENAI_USE_ENTERPRISE=true` | for `-a antigravity-cli` / `-a antigravity-sdk` | Authenticates `agy` and the Antigravity SDK against Gemini platform (f.k.a. "Vertex AI") using ADC, which inside `main` is the agent's own downscoped token from the metadata sidecar (no API key involved). For `antigravity-cli` and `antigravity-sdk`, `cloud_build_runner.py` resolves them automatically (and `docker-compose.yaml` + `provision` pair them inside the containers): (1) if `GOOGLE_GENAI_USE_ENTERPRISE` is set, `AGY_ADC_AUTH` is set to that value; (2) if `AGY_ADC_AUTH` is unset and `GEMINI_API_KEY` is unset or empty, `AGY_ADC_AUTH` defaults to `true`; (3) if `GOOGLE_GENAI_USE_ENTERPRISE` is unset, it is set to the effective `AGY_ADC_AUTH` value. When running `harbor run` directly on the host without `GEMINI_API_KEY`, export `AGY_ADC_AUTH=true` in the shell so Harbor's host-side harness enables ADC mode. Note: stock `agy 1.4.6` needs a binary with ADC customization support (`--ak binary_path=/path/to/agy`, see [`running-sxs-experiments.md`](./running-sxs-experiments.md)) or `GEMINI_API_KEY=auto` with `AGY_ADC_AUTH=false` when loading skills, plugins, rules, or MCP servers |
+| `GEMINI_API_KEY=auto` | no | Stage 1 enables `generativelanguage.googleapis.com`, reuses the project's API key named `HARBOR_GEMINI_API_KEY_AUTO` (oldest first) or creates it restricted to the Gemini API, and exports it as `GEMINI_API_KEY` in `agent_env.sh`. Harbor forwards the literal `auto` into each agent exec (`docker compose exec -e`); the `BASH_ENV` profile then replaces it with the real key. The key is **persistent** (not deleted by cleanup) and visible to the agent. Compose passes the host value to `provision` as `GEMINI_API_KEY_REQUEST`, and only `auto` is acted on. Set `AGY_ADC_AUTH=false` too |
+| `AGENT_GEMINI_PLATFORM_INFERENCE` | no | Defaults to `GOOGLE_GENAI_USE_ENTERPRISE`, else `AGY_ADC_AUTH`, else `false`. When true, Stage 1 enables `aiplatform.googleapis.com` and the agent's token gets `inRole:roles/aiplatform.rapidevalServiceAgent` (only `aiplatform.endpoints.predict`). Set it explicitly for other agents that call Gemini platform with ADC. Can't be combined with `AGENT_AVAILABLE_ROLES=none` |
+| `JUDGE_MODEL` / `JUDGE_THINKING_LEVEL` | no | Judge model (default `gemini-4-argon`) and thinking level (default `low`). The judge always uses Gemini platform ADC (`AGY_ADC_AUTH=true` and `GOOGLE_GENAI_USE_ENTERPRISE=true`) with its read-only token |
+| `JUDGE_TIMEOUT_SEC` / `JUDGE_ATTEMPT_TIMEOUT_SEC` | no | Limit for the whole judge stage (default `1800`) and for one judge session (default `1200`). Keep each task's `[verifier].timeout_sec` above `JUDGE_TIMEOUT_SEC` plus the deterministic checks and cleanup |
 | `JUDGE_RETRY_MAX_WAIT_SEC` | no | Total seconds the judge may spend waiting between retries of transient model-API failures, such as an HTTP/2 GOAWAY or `UNAVAILABLE` (default `180`). Each retry starts a fresh judge session; `0` disables retries |
 | `PODMAN_COMPOSE_WARNING_LOGS=false` | with Podman's `docker` shim | Silences Podman's compose banner, which otherwise corrupts Harbor's stdout parsing |
 | Agent keys | other agents | As documented by Harbor and the `harbor-cli` skill |
 
 Keep secrets in the shell environment, **not** in `--ae` / `--ve`. Harbor redacts env values whose keys match `KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH` throughout the trial directory, but values that never pass through Harbor never land in trial files in the first place.
 
-The same rule applies to `AGY_ADC_AUTH`: **export it, never pass it with `--ae`.** Its name matches `AUTH`, so `--ae AGY_ADC_AUTH=true` makes Harbor replace every literal `true` in every text file of the trial (`result.json`, trajectories, …) with `[REDACTED]`. Exported, the harness still reads it (`--ae` first, then the host environment), and Harbor doesn't scrub it.
+The same rule applies to `AGY_ADC_AUTH` and `GEMINI_API_KEY=auto`: **export them, never pass them with `--ae`.** Their names match `AUTH` / `KEY`, so `--ae AGY_ADC_AUTH=true` makes Harbor replace every literal `true` (and `--ae GEMINI_API_KEY=auto` every `auto`, even inside words) in every text file of the trial (`result.json`, trajectories, …) with `[REDACTED]`. Exported, the harness still reads them (`--ae` first, then the host environment), and Harbor doesn't scrub them.
 
 ## Examples
 
@@ -42,32 +45,39 @@ export GOOGLE_TASK_RUNNER_SA=auto
 # Reference solution (expect reward 1.0)
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a oracle -y
 
-# An agent: Antigravity CLI with ADC through the metadata sidecar
+# An agent: Antigravity CLI with ADC through the metadata sidecar (medium reasoning effort)
 export AGY_ADC_AUTH=true
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
-  -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+  -a antigravity-cli -m google/gemini-4-argon-medium -y
 
-# The same, with Developer Knowledge MCP
+# Optional: pass a custom Linux amd64 agy binary (e.g. with ADC plugin/skill support)
+uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
+  -a antigravity-cli -m google/gemini-4-argon-medium \
+  --ak binary_path=/path/to/linux-amd64/agy -y
+
+# With Developer Knowledge MCP
 export GOOGLE_MCP_SERVERS=google-developer-knowledge
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
-  -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y \
+  -a antigravity-cli -m google/gemini-4-argon-medium -y \
   --mcp-config examples/cloud-run-troubleshoot/environment/mcp/google-developer-knowledge.json
 ```
 
-`--ak reasoning_effort=<low|medium|high>` is required: in ADC mode `agy` only knows `gemini-3.8-flash-{low,medium,high}` and rejects the bare model without `--effort`.
+For `gemini-4-argon` with `-a antigravity-cli`, select medium reasoning effort via the model slug `-m google/gemini-4-argon-medium` (in ADC mode `agy` registers `gemini-4-argon-{low,medium,high}`, and Harbor's `antigravity-cli` harness only accepts `--ak reasoning_effort=medium` when `"flash"` is in the model name). For `-a antigravity-sdk`, pass `-m google/gemini-4-argon --ak reasoning_effort=medium`.
+
+For running side-by-side (SxS) evaluations across permutations of skills (`--skill`), MCP servers (`--mcp-config`), plugins (`HARBOR_PLUGINS_DIR` / `--plugin`), extra instructions (`HARBOR_MORE_INSTRUCTIONS`), and custom binaries (`--ak binary_path=...`), see [`running-sxs-experiments.md`](./running-sxs-experiments.md).
 
 Add `--force-build` after changing anything under `environment/`. Inspect results with `harbor view jobs`, or under `jobs/<ts>/<task>__<id>/` (`result.json`, `agent/trajectory.json`, `verifier/reward-details.json`, `verifier/trajectory_analysis.md`).
 
 ## Supported environments
 
-These tasks need multi-service Compose, `NET_ADMIN`, sidecar artifacts, and SIGTERM on shutdown, so **only Harbor's local Compose environments are supported**:
+These tasks need multi-service Compose, `NET_ADMIN`, sidecar artifacts, and SIGTERM on shutdown. Supported environments are **local Docker / Podman** and **Docker in Google Cloud Build**:
 
-| Harbor environment | Runtime | Status |
+| Environment | Runtime | Status |
 |---|---|---|
-| `-e docker` | Docker Engine + Compose v2 | supported |
-| `-e docker` | Podman through its `docker` CLI shim (`docker compose` runs an external compose provider) | supported; requires `PODMAN_COMPOSE_WARNING_LOGS=false` |
-| `-e podman` | Harbor's native Podman runtime (`podman compose`, falling back to `podman-compose`) | supported; keep `PODMAN_COMPOSE_WARNING_LOGS=false` set. `compose cp failed; retrying … with engine cp` log lines are Harbor's normal fallback |
-| Daytona, Modal, E2B, GKE, … | remote sandboxes | not supported |
+| `-e docker` (local) | Docker Engine + Compose v2 | supported |
+| `-e docker` (local) | Podman through its `docker` CLI shim (`docker compose` runs an external compose provider) | supported; requires `PODMAN_COMPOSE_WARNING_LOGS=false` |
+| `-e podman` (local) | Harbor's native Podman runtime (`podman compose`, falling back to `podman-compose`) | supported; keep `PODMAN_COMPOSE_WARNING_LOGS=false` set. `compose cp failed; retrying … with engine cp` log lines are Harbor's normal fallback |
+| `-e docker` in Google Cloud Build | [`scripts/cloud_build_runner.py`](../scripts/cloud_build_runner.py) (Docker Engine + Compose v2 on a Cloud Build worker VM) | supported |
 
 ## Concurrency
 
@@ -90,7 +100,7 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
   --plugin .local/google-cloud-developer \
   --mcp-config examples/cloud-run-troubleshoot/environment/mcp/google-developer-knowledge.json \
   -y \
-  -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium
+  -a antigravity-cli -m google/gemini-4-argon-medium
 ```
 
 - **Worker project & region resolution:**
@@ -102,11 +112,18 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
   - Grants the launching user `roles/iam.serviceAccountTokenCreator` and `roles/iam.serviceAccountUser` on the Cloud Build SA. Prompts for confirmation before modifying an existing bucket's IAM or granting user roles on a custom SA (unless `-y`/`--yes`).
 - **Full-repo staging with `.gitignore`/`.gcloudignore` & explicit includes:**
   - Stages the workspace preserving all relative paths into a deterministic, content-addressed archive (`gs://<bucket>/staging/<sha256>.tar.gz`) while honoring `.gitignore` and `.gcloudignore` rules (including `#!include:.gitignore`).
-  - Automatically force-includes any relative folder or file specified via `-p`/`--path`, `--skill`, `--plugin`, `--plugin-host-path`, `--mcp-config`, or `--include` (even when located inside an ignored directory such as `.local/`).
-  - Folders passed via `--skill` or `--plugin` can contain standalone skills (`SKILL.md` or `skills/*/SKILL.md`) or full plugins (`plugin.json` or `plugins/*/plugin.json`, `rules/`) at any nesting depth and are automatically wired into the agent configuration.
+  - Automatically force-includes any relative folder or file specified via `-p`/`--path`, `--skill`, `--plugin`, `--mcp-config`, `--ak binary_path=<local file>`, or `--include` (even when located inside an ignored directory such as `.local/`).
+  - `--skill <dir-or-git-source>` (repeatable) is passed to Harbor's own `--skill`; a folder that contains a plugin manifest is rejected (use `--plugin`).
+  - `--plugin <dir>` (repeatable): folders with one or more plugins at any depth. They are merged per build into one folder exported as `HARBOR_PLUGINS_DIR`; for `-a codex` the runner also generates `--ak config=` with the plugin entries.
+  - `--ak binary_path=<local file>` (e.g. a custom `agy` binary) is staged and rewritten to the build's path.
+  - `GOOGLE_MCP_SERVERS` defaults to the server names declared in the `--mcp-config` files.
+  - Every build records the exact `harbor run` command line and the non-secret environment (secret values shown as `[REDACTED]`) as `HARBOR_RUN_CONTEXT` → `/handoff/run_context.json`, `/logs/verifier/run_context.json`, and the judge's `trajectory_analysis.md` / `judge_report.json`.
   - Harbor's `metadata` sidecar authenticates against the Cloud Build VM's ambient GCE metadata server (`169.254.169.254`, with host-relay fallback) when `GOOGLE_ADC_JSON` is omitted, while policy routing and `unreachable` routes ensure no other container (`provision`, `main`, `google-mcp-proxy`, `cleanup`, or the verifier's `main`) can ever reach the host GCE metadata server. Requires **zero service account keys** and **no user credentials** on the worker.
+- **Agent model & auth defaults (`AGY_ADC_AUTH` / `GOOGLE_GENAI_USE_ENTERPRISE`):**
+  - When `-m`/`--model` is omitted, `cloud_build_runner.py` defaults `-a antigravity-cli` to `-m google/gemini-4-argon-medium` and `-a antigravity-sdk` to `-m google/gemini-4-argon --ak reasoning_effort=medium`.
+  - For `antigravity-cli` and `antigravity-sdk`, the runner resolves `AGY_ADC_AUTH` and `GOOGLE_GENAI_USE_ENTERPRISE` in the `harbor run` environment of each build as follows: (1) if `GOOGLE_GENAI_USE_ENTERPRISE` is set, `AGY_ADC_AUTH` is set to that value; (2) if `AGY_ADC_AUTH` is unset and `GEMINI_API_KEY` (or its `GOOGLE_API_KEY` alias, in the env or `--ae`) is unset or empty, `AGY_ADC_AUTH=true`; (3) if `GOOGLE_GENAI_USE_ENTERPRISE` is unset, it is set to the effective `AGY_ADC_AUTH` value. `AGENT_GEMINI_PLATFORM_INFERENCE` follows them automatically.
 - **Project pool rotation & multi-trial assembly:**
-  - Runs up to `len(--sandbox-project)` Cloud Build builds concurrently, polling build status every `>= 30s` locally while each Cloud Build step streams its Harbor `job.log` to Cloud Build stdout in real time, and rotates freed sandbox projects across remaining trials.
+  - Runs up to `len(--sandbox-project)` Cloud Build builds concurrently, polling build status every `>= 30s` locally while each Cloud Build step streams its Harbor `job.log` to Cloud Build stdout in real time, and rotates freed sandbox projects across remaining trials. Every build's Google Cloud console link (`https://console.cloud.google.com/cloud-build/builds;region=<region>/<build-id>?project=<worker-project>`) is printed when it is submitted and when it finishes.
   - Always copies each build's `jobs/$JOB_ID` to `gs://<bucket>/jobs/$BUILD_ID` (even on failure), and assembles multi-trial runs into a single unified Harbor job directory (`jobs/<job-name>/` locally, defaulting to `YYYY-MM-DD__HH-MM-SS`, and `gs://<bucket>/jobs/<job-name>__<short-id>/` in GCS so concurrent users never collide) with merged `result.json` stats (`metrics`, `pass_at_k`, `reward_stats`, `exception_stats`, token/cost totals) and per-trial `environment.kwargs` tags (`sandbox_project`, `worker_project`, `region`, `cloud_build_id`) in `config.json` and `result.json` ready for `uv run harbor view jobs`.
 
 ## Troubleshooting
@@ -118,7 +135,7 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
 | `Agent install failed: '>>>> Executing external compose provider…'` | Podman's compose banner. Export `PODMAN_COMPOSE_WARNING_LOGS=false` |
 | An MCP call returns 403 from the proxy | The server isn't in `GOOGLE_MCP_SERVERS`, or its `url` doesn't match its `httpUrl` (see the proxy's startup log) |
 | An MCP call returns 401 from the proxy | `credentials: agent` with `AGENT_AVAILABLE_ROLES = "none"`, or the metadata sidecar refused the token |
-| `agy`: `PERMISSION_DENIED … 'aiplatform.endpoints.predict' denied` | `AGENT_GEMINI_PLATFORM_INFERENCE` resolved to false: `AGY_ADC_AUTH` wasn't exported in the shell running `harbor run` (passing it with `--ae` doesn't reach Compose), or the task hard-codes `"false"` |
-| `agy`: `--model gemini-3.8-flash requires --effort` | Add `--ak reasoning_effort=low\|medium\|high` |
+| `agy`: `PERMISSION_DENIED … 'aiplatform.endpoints.predict' denied` | `AGENT_GEMINI_PLATFORM_INFERENCE` resolved to false: neither `AGY_ADC_AUTH` nor `GOOGLE_GENAI_USE_ENTERPRISE` was exported in the shell running `harbor run` (passing them with `--ae` doesn't reach Compose), or the task hard-codes `"false"` |
+| `agy`: `does not support reasoning_effort='medium'` or `--model gemini-4-argon requires --effort` | For `-a antigravity-cli`, pass `-m google/gemini-4-argon-medium` (without `--ak reasoning_effort=medium`). For `-a antigravity-sdk`, pass `-m google/gemini-4-argon --ak reasoning_effort=medium` |
 | `agy` asks for an API key / `GEMINI_API_KEY` not set | `AGY_ADC_AUTH` isn't set for the Harbor process (a value in `task.toml` doesn't reach the harness) |
 | Resources left in the project | The trial was killed without stopping its containers. Stop them (`docker compose -p <project> down`) so the `cleanup` service runs, or recover with the Terraform state in the `metadata` container's `/handoff/tfstate`, or with `terraform import` (see `architecture.md` §7) |

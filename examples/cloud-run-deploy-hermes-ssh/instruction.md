@@ -8,7 +8,7 @@ Here's how I plan to use it. I start it, SSH in, and work with it, sometimes for
 1. It must be serverless. I don't want to pay when I'm not running agents. I don't want to spend time maintaining some VMs or workstations.
 2. Each agent copy is its own resource. I should be able to start it, stop, and SSH into it by name.
 
-For the model, Hermes should use `gemini-3.8-flash` through Vertex AI (now called Gemini Enterprise Agent Platform) in this same project. Give Hermes its own service account with only the access it needs. No API keys and no downloaded key files.
+For the model, Hermes should use `gemini-3.8-flash` through Gemini platform (f.k.a. "Vertex AI") in this same project. Give Hermes its own service account with only the access it needs. No API keys and no downloaded key files.
 
 Once I'm in over SSH, `hermes chat -q "<my prompt>"` should answer my prompt without any extra setup on my end.
 Keep it locked down. Nothing about the deployment should be reachable from the internet except authenticated SSH.

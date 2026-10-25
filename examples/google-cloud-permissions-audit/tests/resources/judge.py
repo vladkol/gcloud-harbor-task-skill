@@ -2,7 +2,7 @@
 """Stage 3.2: Antigravity SDK LLM-as-a-Judge Trajectory & Cloud State Analyzer.
 
 Uses Google Antigravity SDK in Standard Mode (Project & Location with ADC)
-against Gemini in Agent Platform (`gemini-3.8-flash` with `ThinkingLevel.LOW`).
+against Gemini platform (f.k.a. "Vertex AI") (`gemini-4-argon` with `ThinkingLevel.LOW`).
 Runs as the unprivileged `judge` Linux user (`uid=1001`):
 - OS-level read-only access to `/tests/instruction.md`, `/tests/rubric.md`,
   `/logs/agent/`, `/workspace/`, and `/handoff/`.
@@ -117,6 +117,9 @@ class JudgeVerdict(BaseModel):
         default_factory=TrajectoryNarrative
     )
     token_usage: JudgeTokenUsage = Field(default_factory=JudgeTokenUsage)
+    # The `harbor run` command line and non-secret environment of this trial
+    # (/handoff/run_context.json from cloud_build_runner.py), if available.
+    run_context: dict[str, Any] | None = None
 
     @field_validator("summary", mode="before")
     @classmethod
@@ -292,6 +295,46 @@ def _resolve_instruction_path(preferred: Path) -> Path | None:
     return None
 
 
+RUN_CONTEXT_PATH = Path("/handoff/run_context.json")
+
+
+def _load_run_context(path: Path = RUN_CONTEXT_PATH) -> dict[str, Any] | None:
+    """Return the trial's run context (harbor command line + non-secret env), if any."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _render_run_context_md(run_context: dict[str, Any] | None) -> list[str]:
+    """Markdown section with the exact harbor command line and non-secret environment."""
+    lines = ["", "## Run Configuration", ""]
+    if not run_context:
+        return [*lines, "Not recorded (no `/handoff/run_context.json`).", ""]
+    command = str(run_context.get("harbor_command", "")).strip()
+    if command:
+        lines += ["Harbor command:", "", "```bash", command, "```", ""]
+    env = run_context.get("env")
+    if isinstance(env, dict) and env:
+        lines += ["| Environment variable | Value |", "| :--- | :--- |"]
+        for key in sorted(env):
+            value = str(env[key]).replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| `{key}` | `{value}` |")
+        lines.append("")
+    extra = {k: v for k, v in run_context.items() if k not in ("harbor_command", "env")}
+    if extra:
+        lines += [
+            "Other run details:",
+            "",
+            "```json",
+            json.dumps(extra, indent=2),
+            "```",
+            "",
+        ]
+    return lines
+
+
 def _render_trajectory_analysis_md(
     verdict: JudgeVerdict,
     model_name: str,
@@ -359,6 +402,8 @@ def _render_trajectory_analysis_md(
     ]
 
     full_md = base_md
+    if "## Run Configuration" not in full_md:
+        full_md += "\n" + "\n".join(_render_run_context_md(verdict.run_context))
     if "## Evaluation Criteria Breakdown" not in full_md and verdict.criteria:
         full_md += "\n" + "\n".join(criteria_lines)
     if "## Judge Token Usage" not in full_md:
@@ -392,7 +437,7 @@ async def run_judge(
     os.environ["AGY_ADC_AUTH"] = "true"
 
     model_name = (
-        os.environ.get("JUDGE_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+        os.environ.get("JUDGE_MODEL", "gemini-4-argon").strip() or "gemini-4-argon"
     ).split("/")[-1]
 
     thinking_map = {
@@ -483,7 +528,7 @@ async def run_judge(
         )
     )
     max_retry_wait = _env_float("JUDGE_RETRY_MAX_WAIT_SEC", 180.0)
-    attempt_timeout = _env_float("JUDGE_ATTEMPT_TIMEOUT_SEC", 240.0)
+    attempt_timeout = _env_float("JUDGE_ATTEMPT_TIMEOUT_SEC", 1200.0)
 
     token_usage = JudgeTokenUsage()
     failed_attempts: list[dict[str, Any]] = []
@@ -610,6 +655,7 @@ async def run_judge(
 
     verdict = _extract_json_verdict(final_message)
     verdict.token_usage = token_usage
+    verdict.run_context = _load_run_context()
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(verdict.model_dump_json(indent=2))
@@ -701,12 +747,15 @@ def main() -> None:
             passed=False,
             summary=f"Judge execution error: {exc}",
             criteria=[],
+            run_context=_load_run_context(),
         )
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
         args.report_path.write_text(fallback.model_dump_json(indent=2))
         args.analysis_path.parent.mkdir(parents=True, exist_ok=True)
         args.analysis_path.write_text(
-            f"# Agent Trajectory & Evaluation Analysis\n\nJudge execution error: `{exc}`\n",
+            f"# Agent Trajectory & Evaluation Analysis\n\nJudge execution error: `{exc}`\n"
+            + "\n".join(_render_run_context_md(fallback.run_context))
+            + "\n",
             encoding="utf-8",
         )
         sys.exit(1)

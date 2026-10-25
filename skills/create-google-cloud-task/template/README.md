@@ -23,7 +23,7 @@ A reusable Harbor template for Google Cloud evaluation tasks featuring:
      - Runs `tests/verify.sh` as `root` with `ADMIN_AVAILABLE_ROLES` for deterministic cloud state assertions (`deterministic_score`).
    - **Stage 3.2 (runs second — Antigravity SDK LLM-as-a-Judge)**:
      - Locks the `metadata` sidecar to read-only `JUDGE_AVAILABLE_ROLES` (`roles/viewer`, `roles/storage.objectViewer`, `roles/aiplatform.user`).
-     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-3.8-flash` (`ThinkingLevel.LOW`) over `tests/rubric.md` and `instruction.md`.
+     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-4-argon` (`ThinkingLevel.LOW`, up to 30 minutes) over `tests/rubric.md` and `instruction.md`.
      - Outputs `/logs/verifier/trajectory_analysis.md` (covering the problem, obstacles faced, discoveries made, tools & techniques used, final result, and Judge token usage), `/logs/verifier/judge_report.json` (including `token_usage`), `/logs/verifier/judge_trajectory.json` (with per-step `usage_metadata`), and `/logs/verifier/reward-details.json` (for native rendering in `harbor view`).
    - **Optional Cleanup (runs third)**:
      - Unlocks `ADMIN_AVAILABLE_ROLES` on the `metadata` sidecar using a one-time unexported secret, clears `gcloud`'s token cache, and runs `tests/verify.sh --cleanup`.
@@ -116,5 +116,5 @@ uv run harbor run -p <tasks-dir>/<task-name> -e docker --force-build -a oracle -
 
 # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
 export AGY_ADC_AUTH=true
-uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
 ```

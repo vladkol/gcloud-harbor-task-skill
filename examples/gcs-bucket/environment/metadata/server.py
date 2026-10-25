@@ -15,7 +15,7 @@ Supports:
    - Serves `/handoff/resources.txt` at `/computeMetadata/v1/instance/attributes/resources`
    - Serves key-value exports from `/handoff/agent_env.sh` as individual attributes.
 4. AGENT_GEMINI_PLATFORM_INFERENCE=true adds GEMINI_PLATFORM_INFERENCE_ROLE to the agent roles,
-   so an agent can call Gemini Enterprise Agent Platform (Vertex AI) models with its own
+   so an agent can call Gemini platform (f.k.a. "Vertex AI") models with its own
    downscoped token (for example Antigravity CLI with AGY_ADC_AUTH=true).
 5. GOOGLE_TASK_RUNNER_SA (see task_identity.py): every token is minted for a project-local
    runner service account impersonated from the host ADC instead of the host ADC itself
@@ -764,6 +764,8 @@ def main() -> None:
     _start_dns_forwarder()
 
     adc_json = os.environ.get("GOOGLE_ADC_JSON", "")
+    if adc_json.strip():
+        _ensure_metadata_ip_alias()
     project_id = (
         os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT", "")
     ).strip()

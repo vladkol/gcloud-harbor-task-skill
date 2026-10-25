@@ -42,7 +42,7 @@ diff -ruN a/README.md b/README.md
 +2. **Stage 2 (`main` container)**: The agent runs with downscoped `AGENT_AVAILABLE_ROLES` (`inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer,inRole:roles/storage.admin`) and zero access to `/provision` or `/handoff`, discovers `$TARGET_BUCKET`, enables object versioning and uniform bucket-level access, applies the `managed-by=harbor` label, uploads `gs://${TARGET_BUCKET}/manifest.json`, and writes `/workspace/bucket_name.txt`.
 +3. **Stage 3 (Separate Verifier)**:
 +   - **Stage 3.1 (`tests/verify.sh`)**: Deterministically verifies bucket properties, labels, `manifest.json` content, and `/workspace/bucket_name.txt`.
-+   - **Stage 3.2 (`tests/rubric.md` + `tests/resources/judge.py`)**: Runs the Antigravity SDK LLM-as-a-Judge (`gemini-3.8-flash`, `GOOGLE_CLOUD_LOCATION=global`) as unprivileged user `judge` (`uid=1001`) with read-only Google Cloud permissions.
++   - **Stage 3.2 (`tests/rubric.md` + `tests/resources/judge.py`)**: Runs the Antigravity SDK LLM-as-a-Judge (`gemini-4-argon`, `ThinkingLevel.LOW`, `GOOGLE_CLOUD_LOCATION=global`) as unprivileged user `judge` (`uid=1001`) with read-only Google Cloud permissions.
 +   - **Stage 3.3 Cleanup (`tests/verify.sh --cleanup`)**: Deletes `gs://${TARGET_BUCKET}` recursively via `gcloud storage rm`.
  
 -3. **Stage 3: Separate Verifier (`[verifier] environment_mode = "separate"`)**
@@ -52,7 +52,7 @@ diff -ruN a/README.md b/README.md
 -     - Runs `tests/verify.sh` as `root` with `ADMIN_AVAILABLE_ROLES` for deterministic cloud state assertions (`deterministic_score`).
 -   - **Stage 3.2 (runs second — Antigravity SDK LLM-as-a-Judge)**:
 -     - Locks the `metadata` sidecar to read-only `JUDGE_AVAILABLE_ROLES` (`roles/viewer`, `roles/storage.objectViewer`, `roles/aiplatform.user`).
--     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-3.8-flash` (`ThinkingLevel.LOW`) over `tests/rubric.md` and `instruction.md`.
+-     - Runs `tests/resources/judge.py` as the unprivileged Linux user `judge` (`uid=1001`, writable `/judge_workspace` + read-only `gcloud` CLI) using the Google Antigravity SDK in Standard Mode (`vertex=True`, `location="global"`, `AGY_ADC_AUTH=true`) with `gemini-4-argon` (`ThinkingLevel.LOW`, up to 30 minutes) over `tests/rubric.md` and `instruction.md`.
 -     - Outputs `/logs/verifier/trajectory_analysis.md` (covering the problem, obstacles faced, discoveries made, tools & techniques used, final result, and Judge token usage), `/logs/verifier/judge_report.json` (including `token_usage`), `/logs/verifier/judge_trajectory.json` (with per-step `usage_metadata`), and `/logs/verifier/reward-details.json` (for native rendering in `harbor view`).
 -   - **Optional Cleanup (runs third)**:
 -     - Unlocks `ADMIN_AVAILABLE_ROLES` on the `metadata` sidecar using a one-time unexported secret, clears `gcloud`'s token cache, and runs `tests/verify.sh --cleanup`.
@@ -149,8 +149,8 @@ diff -ruN a/README.md b/README.md
  
  # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
  export AGY_ADC_AUTH=true
--uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
-+uv run harbor run -p examples/gcs-bucket -e docker -a antigravity-cli -m google/gemini-3.8-flash --ak reasoning_effort=medium -y
+-uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
++uv run harbor run -p examples/gcs-bucket -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
 --- a/instruction.md	2026-10-15 09:15:24
@@ -323,8 +323,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +printf '%s\n' "${TARGET_BUCKET}" > /workspace/bucket_name.txt
 +echo "Solution complete."
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-22 15:07:18
-+++ b/task.toml	2026-10-22 15:08:07
+--- a/task.toml	2026-10-24 14:19:21
++++ b/task.toml	2026-10-24 14:19:21
 @@ -9,16 +9,16 @@
  [metadata]
  author_name = "Harbor Team"
@@ -336,8 +336,8 @@ diff -ruN a/task.toml b/task.toml
 +tags = ["google-cloud", "gcs", "storage", "llm-judge"]
  
  [verifier]
--timeout_sec = 600.0
-+timeout_sec = 300.0
+-timeout_sec = 2400.0
++timeout_sec = 2100.0
  environment_mode = "separate"
  
  [agent]
@@ -346,7 +346,7 @@ diff -ruN a/task.toml b/task.toml
  
  [environment]
  build_timeout_sec = 600.0
-@@ -28,24 +28,12 @@
+@@ -28,25 +28,15 @@
  skills_dir = "/etc/google-cloud-task/skills"
  
  [environment.env]
@@ -360,10 +360,11 @@ diff -ruN a/task.toml b/task.toml
 -# Google remote MCP servers (off by default): export GOOGLE_MCP_SERVERS=google-developer-knowledge[,...] in the shell
 -# running `harbor run` AND pass `--mcp-config <task>/environment/mcp/<name>.json` for each of them.
  GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"
--# Optional Google Cloud Developer plugin / skills (off by default): set to "true" for the official
--# `google-cloud-developer` plugin, to a GitHub tree URL / fork, or to "local" with GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH.
- GOOGLE_CLOUD_DEVELOPER_PLUGIN = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN:-}"
- GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH = "${GOOGLE_CLOUD_DEVELOPER_PLUGIN_HOST_PATH:-../provision}"
+ # Optional agent plugins (off by default): a host folder with one or more plugins (agy, Claude Code
+ # and Codex layouts). Defaults to this task's provision/ dir, which is ignored.
+ HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"
+ # Run context from cloud_build_runner.py (harbor command line + non-secret env, base64 JSON).
+ HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"
 -# Optional extra instructions appended to the agent's environment and /workspace/resources.txt.
  HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"
 -# Model inference with the agent's own token (adds the predict-only role and enables aiplatform.googleapis.com).
