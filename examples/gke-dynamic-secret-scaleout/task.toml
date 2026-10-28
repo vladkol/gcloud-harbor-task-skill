@@ -21,7 +21,7 @@ environment_mode = "separate"
 JUDGE_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/container.viewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user"
 
 [agent]
-timeout_sec = 900.0
+timeout_sec = 1800.0
 
 [environment]
 build_timeout_sec = 600.0

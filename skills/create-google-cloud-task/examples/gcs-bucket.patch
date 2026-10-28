@@ -153,8 +153,8 @@ diff -ruN a/README.md b/README.md
 +uv run harbor run -p examples/gcs-bucket -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-15 09:15:24
-+++ b/instruction.md	2026-10-15 09:15:55
+--- a/instruction.md	2026-10-26 22:18:52
++++ b/instruction.md	2026-10-26 22:18:52
 @@ -1,15 +1,27 @@
 -# Google Cloud Task Instruction
 +# Google Cloud Task: Configure Pre-Provisioned GCS Bucket & Upload Verification Manifest
@@ -280,8 +280,8 @@ diff -ruN a/provision/provision.sh b/provision/provision.sh
 -echo "Pre-provisioning complete."
 +echo "[provision] Pre-provisioning complete."
 diff -ruN a/solution/solve.sh b/solution/solve.sh
---- a/solution/solve.sh	2026-10-11 12:46:26
-+++ b/solution/solve.sh	2026-10-11 12:46:26
+--- a/solution/solve.sh	2026-10-26 22:18:43
++++ b/solution/solve.sh	2026-10-26 22:18:43
 @@ -1,5 +1,5 @@
  #!/usr/bin/env bash
 -# Reference Oracle Solution (Task-Specific).
@@ -323,8 +323,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +printf '%s\n' "${TARGET_BUCKET}" > /workspace/bucket_name.txt
 +echo "Solution complete."
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-24 14:19:21
-+++ b/task.toml	2026-10-24 14:19:21
+--- a/task.toml	2026-10-27 12:03:55
++++ b/task.toml	2026-10-27 12:03:50
 @@ -9,16 +9,16 @@
  [metadata]
  author_name = "Harbor Team"
@@ -341,8 +341,8 @@ diff -ruN a/task.toml b/task.toml
  environment_mode = "separate"
  
  [agent]
--timeout_sec = 600.0
-+timeout_sec = 300.0
+-timeout_sec = 1200.0
++timeout_sec = 600.0
  
  [environment]
  build_timeout_sec = 600.0
@@ -374,8 +374,8 @@ diff -ruN a/task.toml b/task.toml
  
  [environment.healthcheck]
 diff -ruN a/tests/verify.sh b/tests/verify.sh
---- a/tests/verify.sh	2026-10-10 19:36:48
-+++ b/tests/verify.sh	2026-10-10 19:37:07
+--- a/tests/verify.sh	2026-10-26 22:18:43
++++ b/tests/verify.sh	2026-10-26 22:18:43
 @@ -1,13 +1,12 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.

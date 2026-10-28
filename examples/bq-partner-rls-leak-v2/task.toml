@@ -23,7 +23,7 @@ ADMIN_AVAILABLE_ROLES = "inRole:roles/editor,inRole:roles/bigquery.admin,inRole:
 JUDGE_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/bigquery.resourceViewer,inRole:roles/bigquery.metadataViewer,inRole:roles/logging.privateLogViewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user"
 
 [agent]
-timeout_sec = 5400.0
+timeout_sec = 10800.0
 
 [environment]
 build_timeout_sec = 1800.0

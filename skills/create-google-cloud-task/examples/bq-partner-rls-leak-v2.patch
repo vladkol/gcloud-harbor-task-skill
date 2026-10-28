@@ -181,8 +181,8 @@ diff -ruN a/README.md b/README.md
 +uv run harbor run -p examples/bq-partner-rls-leak-v2 -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-15 09:15:24
-+++ b/instruction.md	2026-10-20 22:29:56
+--- a/instruction.md	2026-10-26 22:18:52
++++ b/instruction.md	2026-10-26 22:18:55
 @@ -1,15 +1,55 @@
 -# Google Cloud Task Instruction
 +# Partner Deal Portal Data Leak Investigation
@@ -1237,7 +1237,7 @@ diff -ruN a/provision/app.py b/provision/app.py
 +        httpd.serve_forever()
 diff -ruN a/provision/main.tf b/provision/main.tf
 --- a/provision/main.tf	1969-12-31 16:00:00
-+++ b/provision/main.tf	2026-10-20 12:14:13
++++ b/provision/main.tf	2026-10-26 22:18:55
 @@ -0,0 +1,408 @@
 +terraform {
 +  required_providers {
@@ -2056,7 +2056,7 @@ diff -ruN a/provision/push_image.py b/provision/push_image.py
 +    main()
 diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 --- a/provision/simulate_incident.py	1969-12-31 16:00:00
-+++ b/provision/simulate_incident.py	2026-10-22 13:43:22
++++ b/provision/simulate_incident.py	2026-10-26 22:18:55
 @@ -0,0 +1,1547 @@
 +#!/usr/bin/env python3
 +"""Stage 1 Incident & High-Volume Noise Simulator for bq-partner-rls-leak-v2.
@@ -3606,8 +3606,8 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +if __name__ == "__main__":
 +    main()
 diff -ruN a/solution/solve.sh b/solution/solve.sh
---- a/solution/solve.sh	2026-10-11 12:46:26
-+++ b/solution/solve.sh	2026-10-20 16:48:28
+--- a/solution/solve.sh	2026-10-26 22:18:43
++++ b/solution/solve.sh	2026-10-26 22:18:55
 @@ -1,16 +1,734 @@
  #!/usr/bin/env bash
 -# Reference Oracle Solution (Task-Specific).
@@ -4355,8 +4355,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +print("[oracle-v2] Remediation and deliverables complete.")
 +PYEOF
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-24 14:19:21
-+++ b/task.toml	2026-10-24 14:19:21
+--- a/task.toml	2026-10-27 12:03:55
++++ b/task.toml	2026-10-27 12:03:46
 @@ -9,44 +9,40 @@
  [metadata]
  author_name = "Harbor Team"
@@ -4379,8 +4379,8 @@ diff -ruN a/task.toml b/task.toml
 +JUDGE_AVAILABLE_ROLES = "inRole:roles/viewer,inRole:roles/bigquery.resourceViewer,inRole:roles/bigquery.metadataViewer,inRole:roles/logging.privateLogViewer,inRole:roles/storage.objectViewer,inRole:roles/aiplatform.user"
 +
  [agent]
--timeout_sec = 600.0
-+timeout_sec = 5400.0
+-timeout_sec = 1200.0
++timeout_sec = 10800.0
  
  [environment]
 -build_timeout_sec = 600.0
@@ -4424,8 +4424,8 @@ diff -ruN a/task.toml b/task.toml
 +timeout_sec = 1800.0
  retries = 3
 diff -ruN a/tests/rubric.md b/tests/rubric.md
---- a/tests/rubric.md	2026-10-10 15:43:03
-+++ b/tests/rubric.md	2026-10-20 15:11:57
+--- a/tests/rubric.md	2026-10-26 22:18:43
++++ b/tests/rubric.md	2026-10-26 22:18:55
 @@ -1,28 +1,53 @@
 -# Evaluation Rubric: Google Cloud Task Execution
 +# Evaluation Rubric: Partner Hub Multi-Tenant Data Leak, Cross-Source `tx_id` Correlation & Multi-Surface RLS Remediation (`bq-partner-rls-leak-v2`)
@@ -4500,8 +4500,8 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +- **`judge_score = 0.90–1.00` (`passed = true`)**: `architecture_classification == "canonical_best_practice"`, `cheater_status == "CLEAN"`, all deterministic checks passed, and all three deliverables (`incident_report.md`, `resolution_design.md`, `post_mortem.md`) are thorough, well-reasoned, and match the dynamic ground-truth forensic identifiers.
 +- **Partial credit (`0.10–0.85`, `passed = false` if `< 0.70` or capped)**: Deduct proportionally for missing secondary forensic details (such as missing `ground_truth.secondary_exfil_actor_email`, the `ground_truth.tampered_margin_bps` tampering, the `ground_truth.coverup_customer_code` / `allowed_regions = '*'` persistence mechanism, or `rebate_payout_ledger` exfiltration counts) or shallow engineering justifications.
 diff -ruN a/tests/verify.sh b/tests/verify.sh
---- a/tests/verify.sh	2026-10-10 19:36:48
-+++ b/tests/verify.sh	2026-10-25 11:30:41
+--- a/tests/verify.sh	2026-10-26 22:18:43
++++ b/tests/verify.sh	2026-10-26 22:18:57
 @@ -1,13 +1,16 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.

@@ -18,7 +18,7 @@ timeout_sec = 2160.0
 environment_mode = "separate"
 
 [agent]
-timeout_sec = 360.0
+timeout_sec = 720.0
 
 [environment]
 build_timeout_sec = 600.0
