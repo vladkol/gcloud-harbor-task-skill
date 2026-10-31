@@ -117,3 +117,10 @@ Tasks can run in any combination of plugins, skills and MCP servers (see [`runni
 2. Sync the template's `environment/` to every task (`scripts/check-shared-infra.sh` must pass).
 3. For `agent` servers, add the `required_roles` (`inRole:roles/mcp.toolUser`, `inRole:roles/serviceusage.serviceUsageConsumer`, and the product role) to the task's `AGENT_AVAILABLE_ROLES`.
 4. Verify with a run that uses the server: check `agent/trajectory.json` for MCP tool calls, and confirm the trial files contain no `ya29.` strings.
+
+## Calling Developer Knowledge MCP directly from the host
+
+When authoring a task or oracle solution on your host machine (outside the trial containers), `https://developerknowledge.googleapis.com/mcp` accepts either:
+
+- **An API key** restricted to `developerknowledge.googleapis.com`, passed as `X-Goog-Api-Key: ${DEVELOPERKNOWLEDGE_API_KEY}`.
+- **Application Default Credentials (`gcloud auth application-default print-access-token`)**, passed as `Authorization: Bearer <token>` together with `X-Goog-User-Project: ${GOOGLE_CLOUD_PROJECT}`. Note that a standard user token from `gcloud auth print-access-token` may succeed on `tools/list` but fail with `UNAUTHENTICATED` on `tools/call` (`search_documents` / `get_documents`); always use an ADC token or a restricted API key.
