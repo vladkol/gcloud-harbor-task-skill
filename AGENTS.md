@@ -21,7 +21,7 @@ Shared infrastructure, which must be byte-identical in the template and every ex
 1. **Shared infrastructure:** edit `template/`, then `rsync -a --delete --exclude __pycache__ template/<path>/ examples/<task>/<path>/` for every example. Run `scripts/check-shared-infra.sh`.
 2. **A task:** edit `examples/<task>/`, then run `scripts/make-example-patches.sh`, and run `--check` before finishing. The check also confirms that each patch round-trips to the full task.
 3. **Docs:** update `SKILL.md` and the relevant `references/*.md` together with the code. If behavior changes, the docs must say so.
-4. **Lint:** `bash -n` every shell script you touched. Run `ruff check` / `ruff format` on Python (the `metadata/server.py`, `scripts/*.py` and `tests/resources/judge.py` scripts run under the Cloud SDK's bundled Python: **stdlib + the Cloud SDK's `third_party` libraries only**, such as `google-auth` and `requests`; its bundled `yaml` is broken under Python 3).
+4. **Lint, type check, test:** `bash -n` every shell script you touched. Run `uv sync` once, then `uv run ruff check`, `uv run ruff format --check`, `uv run ty check` and `uv run pytest` (the root `pyproject.toml` is development tooling only). The `metadata/server.py`, `scripts/*.py` and `tests/resources/judge.py` scripts run on the container's system `python3` (3.13) with **stdlib + the Cloud SDK's `third_party` libraries only** (on `PYTHONPATH`), such as `google-auth` and `requests`; the SDK's bundled `yaml` is broken under Python 3. Never add runtime dependencies for them to `pyproject.toml`.
 5. **Validate end to end** (section "Testing").
 
 ## Invariants: do not break these

@@ -1,0 +1,83 @@
+# Development tooling for this repository only (lint, type check, host-side tests).
+#
+# Nothing that runs inside a Harbor trial depends on this file:
+# - Shared infrastructure (environment/**, tests/resources/**) runs on the container's system
+#   python3 (3.13) with the Cloud SDK's bundled `third_party` libraries (AGENTS.md).
+# - The LLM judge's packages are pinned in tests/resources/Dockerfile (source of truth).
+# - skills/create-google-cloud-task/ must stay self-contained; cloud_build_runner.py stays stdlib-only.
+# The `dev` and `judge` groups below only mirror those runtime versions so checks match containers.
+
+[project]
+name = "gcloud-harbor-task-skill"
+version = "0.0.0"
+description = "Harbor evaluation tasks against real Google Cloud projects (development tooling)"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "ruff>=0.14",
+  "ty>=0.0.91",
+  "pytest>=8",
+  # Floors mirror the Cloud SDK `third_party` versions in gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+  # (google-auth 2.62.0, urllib3 2.8.0, requests 2.32.3) so host tests and type checks see the same
+  # major APIs as the containers. Ranges (not exact pins) keep the optional `harbor` group resolvable.
+  "google-auth>=2.62.0,<3",
+  "urllib3>=2.8.0,<3",
+  "requests>=2.32.3,<3",
+]
+# Mirrors skills/create-google-cloud-task/template/tests/resources/Dockerfile (judge venv).
+judge = [
+  "pydantic>=2",
+  "google-antigravity>=0.1.22",
+]
+# Opt-in (`uv sync --group harbor`): installs the Harbor CLI into .venv. Not a default group so
+# `uv run harbor` keeps using a separately installed Harbor (for example an editable checkout).
+harbor = [
+  "harbor>=0.23.0",
+]
+
+[tool.uv]
+default-groups = ["dev", "judge"]
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
+
+[tool.ruff]
+target-version = "py313"
+# Shared infrastructure is linted once, in the template; examples carry byte-identical copies.
+extend-exclude = ["jobs", "examples/*/environment", "examples/*/tests/resources"]
+
+[tool.pytest.ini_options]
+testpaths = ["skills/create-google-cloud-task/scripts"]
+
+[tool.ty.environment]
+python-version = "3.13"
+extra-paths = [
+  "skills/create-google-cloud-task/template/environment/metadata",  # task_identity, server
+  "skills/create-google-cloud-task/scripts",                        # cloud_build_runner
+]
+
+[tool.ty.src]
+exclude = [
+  "jobs/**",
+  "examples/*/environment/**",       # byte-identical copies of the template (check-shared-infra.sh)
+  "examples/*/tests/resources/**",
+  "**/.ruff_cache/**",
+]
+
+# Example tasks' own provision/ code: self-contained stdlib scripts with loosely typed JSON
+# handling. Report findings as warnings instead of failing the check.
+[[tool.ty.overrides]]
+include = ["examples/**"]
+
+[tool.ty.overrides.rules]
+unresolved-attribute = "warn"
+invalid-argument-type = "warn"
+call-non-callable = "warn"
+not-iterable = "warn"
+invalid-assignment = "warn"
+no-matching-overload = "warn"
+invalid-method-override = "warn"
