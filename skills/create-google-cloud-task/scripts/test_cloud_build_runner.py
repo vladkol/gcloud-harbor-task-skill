@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 import tarfile
@@ -16,6 +17,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import cloud_build_runner as cbr
+
+
+def _tar_member_bytes(tf: tarfile.TarFile, name: str) -> bytes:
+    """Return the contents of regular-file member `name`, failing loudly if it is missing."""
+    member = tf.extractfile(name)
+    if member is None:
+        raise AssertionError(f"{name} is not a regular file in the bundle")
+    return member.read()
 
 
 class FakeGcloud:
@@ -772,9 +781,9 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
     def _read_tar(self, out_tar: pathlib.Path) -> tuple[set[str], dict[str, Any], str]:
         with tarfile.open(out_tar, "r:gz") as tf:
             names = set(tf.getnames())
-            spec = json.loads(tf.extractfile(".trial_spec.json").read().decode("utf-8"))
-            step_sh = (
-                tf.extractfile(".cloudbuild_runner_step.sh").read().decode("utf-8")
+            spec = json.loads(_tar_member_bytes(tf, ".trial_spec.json").decode("utf-8"))
+            step_sh = _tar_member_bytes(tf, ".cloudbuild_runner_step.sh").decode(
+                "utf-8"
             )
         return names, spec, step_sh
 
@@ -882,11 +891,11 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
                 )
                 with tarfile.open(out_tar, "r:gz") as tf:
                     names = set(tf.getnames())
-                    spec = json.loads(tf.extractfile(".trial_spec.json").read())
+                    spec = json.loads(_tar_member_bytes(tf, ".trial_spec.json"))
                     toml = (
-                        tf.extractfile(".harbor_codex_plugins.toml")
-                        .read()
-                        .decode("utf-8")
+                        _tar_member_bytes(tf, ".harbor_codex_plugins.toml").decode(
+                            "utf-8"
+                        )
                         if ".harbor_codex_plugins.toml" in names
                         else ""
                     )
@@ -1036,12 +1045,15 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
                     machine_type=invalid_mt,
                 )
 
-        # 4. Validate against gcloud's actual protobuf parser + CreateBuildConfig(--no-source) if available
+        # 4. Opt-in integration check (HARBOR_TEST_GCLOUD_SDK=1): validate against gcloud's own
+        # protobuf parser + CreateBuildConfig(--no-source). It imports the host Cloud SDK, which
+        # builds a real Cloud Storage client, so it needs authenticated gcloud credentials (and
+        # `cffi` when context-aware mTLS is enabled). Skipped by default to keep unit tests hermetic.
         import shutil
         import subprocess
 
         gcloud_bin = shutil.which("gcloud")
-        if gcloud_bin:
+        if gcloud_bin and os.environ.get("HARBOR_TEST_GCLOUD_SDK") == "1":
             sdk_lib = pathlib.Path(gcloud_bin).resolve().parent.parent / "lib"
             if sdk_lib.is_dir():
                 check_code = (
@@ -1067,12 +1079,15 @@ class StagingAndCloudBuildConfigTests(unittest.TestCase):
                     "    assert proto.source.storageSource.bucket == 'harbor-jobs-worker-proj'\n"
                     "    assert proto.source.storageSource.object == 'staging/abc123.tar.gz'\n"
                 )
+                # core/project only names the default staging bucket; keep the developer's
+                # credentials so the SDK can construct its storage client.
                 proc = subprocess.run(
                     ["python3", "-c", check_code],
                     input=json.dumps(default_cfg),
                     text=True,
                     capture_output=True,
                     check=False,
+                    env={"CLOUDSDK_CORE_PROJECT": "worker-proj", **os.environ},
                 )
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
@@ -1258,11 +1273,20 @@ class SchedulerAndAssemblyTests(unittest.TestCase):
                     )
 
             # Validate against Harbor's actual Pydantic models and JobScanner if available
+            # (Harbor is optional).
             try:
-                from harbor.models.job.result import JobResult
-                from harbor.models.trial.config import TrialConfig
-                from harbor.models.trial.result import TrialResult
-                from harbor.viewer.scanner import JobScanner
+                from harbor.models.job.result import (  # ty: ignore[unresolved-import]
+                    JobResult,
+                )
+                from harbor.models.trial.config import (  # ty: ignore[unresolved-import]
+                    TrialConfig,
+                )
+                from harbor.models.trial.result import (  # ty: ignore[unresolved-import]
+                    TrialResult,
+                )
+                from harbor.viewer.scanner import (  # ty: ignore[unresolved-import]
+                    JobScanner,
+                )
             except ImportError:
                 pass
             else:
