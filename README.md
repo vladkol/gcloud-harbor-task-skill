@@ -22,12 +22,13 @@ skills/create-google-cloud-task/     # the agent skill
 ├── template/                        #   copy this to start a new task
 └── examples/                        #   for agents: each example task as a patch against template/
 examples/                            # complete, runnable example tasks
-├── gcs-bucket/                      #   simple: gcloud provisioning + cleanup.sh
-├── cloud-run-troubleshoot/          #   complex: Terraform, packaged Python app, multiple obstacles
-├── cloud-run-deploy-hermes-ssh/     #   open-ended: agent picks the workload (Cloud Run instance), SSH-only, Gemini
-├── gke-dynamic-secret-scaleout/     #   GKE: GCS config drift + node-pool scale-out causing 50% 500s
+├── bq-ai-support-tickets/           #   BigQuery AI: per-product issue rollup with Gemini (AI.AGG), NULL/window traps
 ├── bq-partner-rls-leak/             #   BigQuery: multi-stage SQLi & RLS cover-up forensics + remediation
 ├── bq-partner-rls-leak-v2/          #   BigQuery: incident forensics with compliance window constraint
+├── cloud-run-deploy-hermes-ssh/     #   open-ended: agent picks the workload (Cloud Run instance), SSH-only, Gemini
+├── cloud-run-troubleshoot/          #   complex: Terraform, packaged Python app, multiple obstacles
+├── gcs-bucket/                      #   simple: gcloud provisioning + cleanup.sh
+├── gke-dynamic-secret-scaleout/     #   GKE: GCS config drift + node-pool scale-out causing 50% 500s
 └── google-cloud-permissions-audit/  #   sandbox-boundary checks (metadata lockdown, identity tokens)
 scripts/
 ├── check-shared-infra.sh            # shared files identical to the template in every example?
@@ -61,7 +62,7 @@ export PODMAN_COMPOSE_WARNING_LOGS=false
 
 ## Quick start
 
-Prerequisites: Harbor, Docker or Podman with Compose, Application Default Credentials (`gcloud auth application-default login`), and a disposable Google Cloud project.
+Prerequisites: Harbor, a running Docker or Podman daemon with the Compose v2 plugin (`docker info && docker compose version`), Application Default Credentials (`gcloud auth application-default login` keeping the default `openid,userinfo.email,cloud-platform` scopes), and a disposable Google Cloud project.
 
 ```bash
 export GOOGLE_ADC_JSON="$(cat ~/.config/gcloud/application_default_credentials.json)"

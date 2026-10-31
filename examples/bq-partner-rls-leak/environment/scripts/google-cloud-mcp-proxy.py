@@ -229,7 +229,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "status": "ok",
-                    "servers": sorted(c["name"] for c in self.allowed.values()),
+                    "servers": sorted(str(c["name"]) for c in self.allowed.values()),
                 },
             )
             return

@@ -1,25 +1,4 @@
-"""Trial identity: a project-local runner service account (default) or the host ADC directly.
-
-GOOGLE_TASK_RUNNER_SA selects the principal that every token in a trial belongs to:
-- "auto" (default when empty/unset): `harbor-task-runner@<project>.iam.gserviceaccount.com`.
-  `ensure_runner()` creates it if missing, grants it RUNNER_ROLES on the project, and grants the
-  host ADC principal `roles/iam.serviceAccountTokenCreator` on it. Every token is then minted by
-  impersonating it.
-- "none" / "false" / "off" / "disabled": use the host ADC from GOOGLE_ADC_JSON directly.
-- "<email>": an existing service account, impersonated as-is (no bootstrap).
-
-Why: tools that act *as the principal* (OS Login / Cloud Run SSH, audit logs) need a principal
-inside the project's organization, and APIs like `apikeys.googleapis.com` reject user ADC tokens
-whose OAuth client quota project is Google Cloud SDK's shared project (`764086051850`). A service
-account created in the target project belongs to the project's organization and has the project
-as its native consumer identity.
-
-Downscoping is unchanged: callers wrap the returned credentials in a Credential Access Boundary.
-The host ADC stays the root credential and is only ever used to impersonate (and, for "auto",
-to bootstrap). No service account key is ever created.
-
-Stdlib + the Cloud SDK's bundled google-auth (PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party).
-"""
+"""Manage the trial identity (impersonated project-local runner service account or host ADC)."""
 
 from __future__ import annotations
 
@@ -40,12 +19,6 @@ from google.auth import impersonated_credentials
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 RUNNER_ACCOUNT_ID = "harbor-task-runner"
-# The runner's own project roles. Every stage is further downscoped from these.
-# - editor: create/manage resources
-# - iam.securityAdmin: project and resource-level setIamPolicy (no owner anywhere)
-# - storage.admin: bucket IAM & object lifecycle management (matches DEFAULT_ADMIN_ROLES)
-# - iap.tunnelResourceAccessor: IAP TCP forwarding (Cloud Run / Compute SSH); editor lacks it
-# - aiplatform.user: Gemini platform (f.k.a. "Vertex AI") calls (matches DEFAULT_ADMIN_ROLES)
 RUNNER_ROLES = (
     "roles/editor",
     "roles/iam.securityAdmin",
@@ -60,13 +33,12 @@ RUNNER_REQUIRED_PERMISSIONS = (
     "storage.buckets.create",
 )
 TOKEN_CREATOR_ROLE = "roles/iam.serviceAccountTokenCreator"
-# Default audience for identity tokens requested without one (gcloud's OAuth client ID,
-# the audience `gcloud auth print-identity-token` tokens carry for user credentials).
 DEFAULT_ID_TOKEN_AUDIENCE = "32555940559.apps.googleusercontent.com"
 PROPAGATION_TIMEOUT_SECONDS = 300
 
 
 def _log(message: str) -> None:
+    """Write a status message to stderr."""
     print(f"[task-identity] {message}", file=sys.stderr, flush=True)
 
 
@@ -88,7 +60,7 @@ def _default_gateway_ip() -> str:
 
 
 class _HostRelayCredentials(google.auth.credentials.Credentials):
-    """Credentials fetched from a host-published metadata relay via the container's bridge gateway."""
+    """Fetch host ADC access tokens from the bridge-gateway metadata relay."""
 
     def __init__(
         self,
@@ -115,6 +87,7 @@ class _HostRelayCredentials(google.auth.credentials.Credentials):
         return _default_gateway_ip()
 
     def refresh(self, request: Any = None) -> None:
+        """Refresh the access token from the host relay with retry and expiry fallback."""
         del request
         last_err = "no relay port configured"
         url = ""
@@ -233,6 +206,7 @@ def _api(
     body: dict | None = None,
     project_id: str = "",
 ) -> tuple[int, dict]:
+    """Execute a JSON REST request with bearer authentication and exponential backoff on 429/5xx."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
     last_status = 500
     last_payload: dict = {}
@@ -267,32 +241,43 @@ def _api(
     return last_status, last_payload
 
 
+def _as_member(email: str) -> str:
+    """Format an email address as an IAM member string ('serviceAccount:...' or 'user:...')."""
+    kind = "serviceAccount" if email.endswith(".gserviceaccount.com") else "user"
+    return f"{kind}:{email}"
+
+
 def host_member(
     host_creds: google.auth.credentials.Credentials, info: dict, token: str
 ) -> str:
-    """IAM member string for the host ADC principal (user:... or serviceAccount:...)."""
+    """Resolve the IAM member string for the host ADC principal via credential metadata, tokeninfo, or userinfo."""
     email = info.get("client_email") or getattr(
         host_creds, "service_account_email", None
     )
     if isinstance(email, str) and email and email != "default":
         return f"serviceAccount:{email}"
-    status, data = _api(
-        "GET",
+    account = info.get("account")
+    if isinstance(account, str) and "@" in account:
+        return _as_member(account)
+    for url in (
         "https://oauth2.googleapis.com/tokeninfo?access_token="
         + urllib.parse.quote(token),
-        token,
+        "https://openidconnect.googleapis.com/v1/userinfo",
+    ):
+        status, data = _api("GET", url, token)
+        email = data.get("email") if status == 200 else None
+        if isinstance(email, str) and email:
+            return _as_member(email)
+    raise RuntimeError(
+        "could not determine the host ADC principal email (tokeninfo/userinfo returned no email; "
+        "re-run `gcloud auth application-default login` keeping the default "
+        "`openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/cloud-platform` scopes, "
+        "or set GOOGLE_TASK_RUNNER_SA=<sa-email>|none)"
     )
-    email = data.get("email") if status == 200 else None
-    if not isinstance(email, str) or not email:
-        raise RuntimeError(
-            "could not determine the host ADC principal email (tokeninfo returned no email)"
-        )
-    kind = "serviceAccount" if email.endswith(".gserviceaccount.com") else "user"
-    return f"{kind}:{email}"
 
 
 def _add_bindings(policy: dict, member: str, roles: tuple[str, ...]) -> bool:
-    """Add `member` to each role (unconditional bindings). Returns True if the policy changed."""
+    """Add `member` to each role (unconditional bindings) and return True if the policy changed."""
     changed = False
     bindings = policy.setdefault("bindings", [])
     for role in roles:
@@ -318,10 +303,7 @@ def _ensure_policy(
     what: str,
     project_id: str = "",
 ) -> bool:
-    """Read-modify-write an IAM policy with etag and new-SA propagation retries.
-
-    Returns True if the policy was modified, False if all bindings were already present.
-    """
+    """Read-modify-write an IAM policy with etag and new-SA propagation retries."""
     for attempt in range(12):
         status, policy = _api(
             "POST",
@@ -357,16 +339,20 @@ def ensure_runner(
     project_id: str,
     email: str,
 ) -> bool:
-    """Idempotently create the runner service account and its grants (GOOGLE_TASK_RUNNER_SA=auto).
+    """Idempotently create the runner service account and grant its project and impersonation roles.
 
-    Returns True if the project IAM policy was modified (so the caller should wait for
-    project-level role propagation before serving tokens to Stage 1).
+    Grant RUNNER_ROLES (editor, iam.securityAdmin, storage.admin, iap.tunnelResourceAccessor,
+    aiplatform.user) on the project, and grant roles/iam.serviceAccountTokenCreator on the
+    runner SA to the host ADC principal when not already inherited. Return True if the project
+    IAM policy changed.
     """
     from google.auth.transport.requests import Request
 
     if not host_creds.valid or not host_creds.token:
         host_creds.refresh(Request())
     token = host_creds.token
+    if not token:
+        raise RuntimeError("host ADC refresh returned no access token")
     iam = "https://iam.googleapis.com/v1"
     sa_url = f"{iam}/projects/{project_id}/serviceAccounts/{email}"
 
@@ -388,7 +374,6 @@ def ensure_runner(
         if status not in (200, 409):
             raise RuntimeError(f"creating {email} failed ({status}): {data}")
         _log(f"created service account {email}")
-        # A new account is not immediately visible to setIamPolicy.
         for _ in range(30):
             if _api("GET", sa_url, token, project_id=project_id)[0] == 200:
                 break
@@ -406,16 +391,27 @@ def ensure_runner(
         f"project {project_id}",
         project_id=project_id,
     )
-    member = host_member(host_creds, host_info, token)
-    _ensure_policy(
-        f"{sa_url}:getIamPolicy",
-        f"{sa_url}:setIamPolicy",
+    perm_status, perm_data = _api(
+        "POST",
+        f"{sa_url}:testIamPermissions",
         token,
-        member,
-        (TOKEN_CREATOR_ROLE,),
-        email,
+        {"permissions": ["iam.serviceAccounts.getAccessToken"]},
         project_id=project_id,
     )
+    has_token_creator = perm_status == 200 and "iam.serviceAccounts.getAccessToken" in (
+        perm_data.get("permissions") or ()
+    )
+    if not has_token_creator:
+        member = host_member(host_creds, host_info, token)
+        _ensure_policy(
+            f"{sa_url}:getIamPolicy",
+            f"{sa_url}:setIamPolicy",
+            token,
+            member,
+            (TOKEN_CREATOR_ROLE,),
+            email,
+            project_id=project_id,
+        )
     return project_changed
 
 
@@ -458,7 +454,7 @@ def wait_for_project_permissions(
 def impersonate(
     host_creds: google.auth.credentials.Credentials, email: str, wait: bool = True
 ) -> impersonated_credentials.Credentials:
-    """Credentials for `email`, minted from the host ADC. Waits for IAM propagation if asked."""
+    """Mint impersonated credentials for `email` from the host ADC, waiting for IAM propagation if requested."""
     from google.auth.transport.requests import Request
 
     creds = impersonated_credentials.Credentials(
@@ -472,35 +468,42 @@ def impersonate(
         try:
             creds.refresh(Request())
             return creds
-        except Exception as exc:  # google.auth.exceptions.RefreshError on 403/404 while SA/grants propagate
+        except Exception as exc:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"cannot impersonate {email}: {exc}") from exc
             _log(f"waiting for permission to impersonate {email} to propagate...")
             time.sleep(10)
 
 
-def id_token(runner_creds: impersonated_credentials.Credentials, audience: str) -> str:
-    """OIDC identity token for the runner service account."""
+def id_token(runner_creds: google.auth.credentials.Credentials, audience: str) -> str:
+    """Mint an OIDC identity token for the runner service account (defaulting audience to gcloud's client ID)."""
     from google.auth.transport.requests import Request
 
+    # Callers pass the trial's source credentials, which are the impersonated runner whenever
+    # a runner service account is configured (the only case in which this is called).
+    if not isinstance(runner_creds, impersonated_credentials.Credentials):
+        raise TypeError("identity tokens require impersonated runner credentials")
     creds = impersonated_credentials.IDTokenCredentials(
         target_credentials=runner_creds,
         target_audience=audience or DEFAULT_ID_TOKEN_AUDIENCE,
         include_email=True,
     )
     creds.refresh(Request())
+    if not creds.token:
+        raise RuntimeError(f"no identity token returned for audience {audience!r}")
     return creds.token
 
 
 def trial_credentials(
     adc_json: str, project_id: str, runner_setting: str, bootstrap: bool = False
 ) -> tuple[google.auth.credentials.Credentials, dict, str]:
-    """Return (credentials to downscope, host ADC info, runner email or '').
+    """Return `(credentials_to_downscope, host_adc_info, runner_email)` for the trial.
 
-    With a runner configured (default: 'auto') the credentials are the impersonated runner;
-    when set to 'none'/'false'/'off'/'disabled', the host ADC is used directly.
-    `bootstrap=True` idempotently ensures the service account and all RUNNER_ROLES bindings
-    exist, and waits for newly granted project roles to propagate before returning.
+    Impersonate a project-local service account (`harbor-task-runner@<project>` when
+    `runner_setting="auto"`) so tools that act as the principal (OS Login / Cloud Run SSH,
+    audit logs, API Keys) operate within the target project's organization and consumer
+    quota instead of the host user's shared Cloud SDK quota project. When `runner_setting`
+    is 'none'/'false'/'off'/'disabled', return the raw host ADC credentials directly.
     """
     host_creds, info = load_host_credentials(adc_json)
     email = runner_email(runner_setting, project_id)

@@ -1,27 +1,5 @@
 #!/usr/bin/env python3
-"""GCE Metadata Server emulator that mints project-scoped OAuth2 access tokens.
-
-Supports:
-1. Project-scoped STS downscoped tokens locked to //cloudresourcemanager.googleapis.com/projects/$GOOGLE_CLOUD_PROJECT.
-2. Phase-aware privilege separation:
-   - Agent stack: serves ADMIN_AVAILABLE_ROLES to the `provision` container until
-     `/handoff/.provision_done` is created, then permanently switches to serving
-     AGENT_AVAILABLE_ROLES for the `main` (agent) container.
-   - Verifier stack: supports a one-time cryptographic lock (`/_internal/lock-judge`
-     and `/_internal/unlock-admin`) so Stage 3.2 (LLM-as-a-Judge) only receives
-     read-only JUDGE_AVAILABLE_ROLES while Stage 3.1 (Deterministic verify + cleanup)
-     receives ADMIN_AVAILABLE_ROLES.
-3. Custom GCE instance attributes at `/computeMetadata/v1/instance/attributes/`:
-   - Serves `/handoff/resources.txt` at `/computeMetadata/v1/instance/attributes/resources`
-   - Serves key-value exports from `/handoff/agent_env.sh` as individual attributes.
-4. AGENT_GEMINI_PLATFORM_INFERENCE=true adds GEMINI_PLATFORM_INFERENCE_ROLE to the agent roles,
-   so an agent can call Gemini platform (f.k.a. "Vertex AI") models with its own
-   downscoped token (for example Antigravity CLI with AGY_ADC_AUTH=true).
-5. GOOGLE_TASK_RUNNER_SA (see task_identity.py): every token is minted for a project-local
-   runner service account impersonated from the host ADC instead of the host ADC itself
-   ("auto" creates and grants `harbor-task-runner@<project>`). The instance identity
-   (service-accounts/default/email) is then the runner's email.
-"""
+"""Emulate the GCE metadata server and mint stage-scoped OAuth2 access tokens."""
 
 from __future__ import annotations
 
@@ -46,8 +24,6 @@ from google.auth import downscoped
 from google.auth.transport.urllib3 import Request
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
-# No roles/owner anywhere: editor + iam.securityAdmin (project/resource setIamPolicy) cover
-# administration; iap.tunnelResourceAccessor covers SSH through IAP (editor lacks it).
 DEFAULT_ADMIN_ROLES = (
     "inRole:roles/editor",
     "inRole:roles/iam.securityAdmin",
@@ -65,10 +41,6 @@ DEFAULT_JUDGE_ROLES = (
     "inRole:roles/storage.objectViewer",
     "inRole:roles/aiplatform.user",
 )
-# Exactly one permission, `aiplatform.endpoints.predict` (model inference, including countTokens).
-# It is the smallest predefined role with that permission; it cannot create or deploy resources.
-# Credential Access Boundaries accept no condition on project-wide rules, so the permission
-# can't be pinned to Gemini models only.
 GEMINI_PLATFORM_INFERENCE_ROLE = "inRole:roles/aiplatform.rapidevalServiceAgent"
 TRUE_VALUES = ("true", "1", "yes", "on")
 DEFAULT_NUMERIC_PROJECT_ID = "100000000000"
@@ -77,10 +49,11 @@ HANDOFF_DIR = Path(os.environ.get("HANDOFF_DIR", "/handoff"))
 PROVISION_DONE_FILE = HANDOFF_DIR / ".provision_done"
 RESOURCES_TXT_FILE = HANDOFF_DIR / "resources.txt"
 AGENT_ENV_FILE = HANDOFF_DIR / "agent_env.sh"
-DNS_UPSTREAMS = (("8.8.8.8", 53), ("8.8.4.4", 53))
+DNS_UPSTREAMS: tuple[tuple[str, int], ...] = (("8.8.8.8", 53), ("8.8.4.4", 53))
 
 
 def _parse_roles(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Parse a comma-separated role list, returning an empty tuple when disabled."""
     cleaned = raw.strip()
     if cleaned.lower() in ("none", "disabled", "false", "off"):
         return ()
@@ -89,14 +62,14 @@ def _parse_roles(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _with_inference_role(roles: tuple[str, ...], enabled: bool) -> tuple[str, ...]:
-    """Append GEMINI_PLATFORM_INFERENCE_ROLE unless disabled, empty (`none`), or present."""
+    """Append GEMINI_PLATFORM_INFERENCE_ROLE (`aiplatform.endpoints.predict` only) when enabled."""
     if not enabled or not roles or GEMINI_PLATFORM_INFERENCE_ROLE in roles:
         return roles
     return (*roles, GEMINI_PLATFORM_INFERENCE_ROLE)
 
 
 def _ensure_public_dns_resolv_conf() -> None:
-    """Ensure /etc/resolv.conf uses public DNS so binding 169.254.169.254/32 never breaks DNS on GCE."""
+    """Configure /etc/resolv.conf with public DNS so binding 169.254.169.254/32 never breaks DNS on GCE."""
     resolv = Path("/etc/resolv.conf")
     try:
         resolv.write_text(
@@ -209,16 +182,11 @@ def _ensure_metadata_ip_alias() -> None:
 
 
 class IdentityTokensDisabledError(Exception):
-    """Raised when the identity endpoint is requested while IDENTITY_ENDPOINT_ENABLED=false.
-
-    Mapped to HTTP 404 (not 403): gcloud requests an ID token on every credential
-    refresh (including `gcloud auth print-access-token`) and only tolerates 404 from
-    the identity endpoint; a 403 makes gcloud raise MetadataServerException.
-    """
+    """Signal that the identity endpoint is disabled (mapped to HTTP 404 so gcloud does not crash on 403)."""
 
 
 class ScopedCredentialSet:
-    """Holds a downscoped credential for a specific role tuple."""
+    """Mint and cache project-scoped Credential Access Boundary tokens for a role tuple."""
 
     def __init__(
         self,
@@ -247,6 +215,7 @@ class ScopedCredentialSet:
         )
 
     def get_token_payload(self) -> dict[str, object]:
+        """Return a fresh OAuth2 access token payload, refreshing when within REFRESH_MARGIN_SECONDS."""
         if self._creds is None:
             raise PermissionError("Metadata server is disabled for this stage.")
         with self._lock:
@@ -275,7 +244,14 @@ class ScopedCredentialSet:
 
 
 class MultiStageTokenBroker:
-    """Manages project-scoped tokens across Pre-Provisioning, Agent, and Verifier stages."""
+    """Broker project-scoped tokens across pre-provisioning, agent, and verifier stages.
+
+    In the agent stack (`initial_mode="auto"`), serve `admin_roles` only to the `provision`
+    container IP until `/handoff/.provision_done` appears, then permanently lock to
+    `agent_roles` and wipe admin/judge credentials from memory. In the verifier stack
+    (`initial_mode="admin"`), support one-time cryptographic transitions (`lock_judge_mode` /
+    `unlock_admin_mode`) so Stage 3.2 receives read-only `judge_roles`.
+    """
 
     def __init__(
         self,
@@ -298,10 +274,8 @@ class MultiStageTokenBroker:
         self.region = region
         self.zone = f"{region}-a"
         self._mode_lock = threading.Lock()
-        self._initial_mode = (
-            initial_mode  # "auto" (agent stack) or "admin" (verifier stack)
-        )
-        self._mode = initial_mode  # "auto", "agent", "judge", "admin"
+        self._initial_mode = initial_mode
+        self._mode = initial_mode
         self._allow_identity_token = allow_identity_token
         self._judge_unlock_secret: str | None = None
         self._admin_roles = admin_roles
@@ -310,9 +284,6 @@ class MultiStageTokenBroker:
         self._http = urllib3.PoolManager()
         self._request = Request(self._http)
 
-        # Root credentials for every stage: the host ADC (from GOOGLE_ADC_JSON or the host GCE
-        # metadata server), or the runner service account impersonated from it
-        # (GOOGLE_TASK_RUNNER_SA; "auto" creates and grants it first).
         self._source_creds, cred_info, self._runner_email = (
             task_identity.trial_credentials(
                 adc_json, project_id, runner_setting, bootstrap=True
@@ -329,7 +300,6 @@ class MultiStageTokenBroker:
             self._source_creds, project_id, judge_roles, self._request
         )
 
-        # Warm up primary token on startup and resolve metadata identity.
         if self._admin_set.roles:
             self._admin_set.get_token_payload()
         elif self._agent_set.roles:
@@ -345,6 +315,7 @@ class MultiStageTokenBroker:
 
     @staticmethod
     def _is_provision_client(client_ip: str) -> bool:
+        """Check whether client_ip belongs to the pre-provisioning container (/handoff/.provision_ip)."""
         if not client_ip or client_ip == "127.0.0.1":
             return True
         prov_ip_file = HANDOFF_DIR / ".provision_ip"
@@ -362,6 +333,7 @@ class MultiStageTokenBroker:
         return False
 
     def _is_cleanup_client(self, client_ip: str) -> bool:
+        """Check whether client_ip belongs to the cleanup container (/handoff/.cleanup_ip)."""
         if not client_ip or client_ip == "127.0.0.1":
             return False
         cleanup_ip_file = HANDOFF_DIR / ".cleanup_ip"
@@ -380,6 +352,7 @@ class MultiStageTokenBroker:
         return client_ip in self._cleanup_ips
 
     def is_current_stage_disabled(self, client_ip: str = "") -> bool:
+        """Return True when the active stage for client_ip has an empty role set."""
         mode = self.effective_mode(client_ip=client_ip)
         if mode in ("admin", "cleanup"):
             return not self._admin_roles
@@ -388,7 +361,7 @@ class MultiStageTokenBroker:
         return not self._agent_set.roles
 
     def get_identity_token(self, audience: str = "", client_ip: str = "") -> str:
-        """Return an OIDC ID token for gcloud auth print-identity-token when IDENTITY_ENDPOINT_ENABLED=true."""
+        """Mint an OIDC ID token when IDENTITY_ENDPOINT_ENABLED=true, or raise IdentityTokensDisabledError."""
         if not self._allow_identity_token:
             raise IdentityTokensDisabledError(
                 "Identity token endpoint is disabled (set IDENTITY_ENDPOINT_ENABLED=true to enable)."
@@ -407,6 +380,7 @@ class MultiStageTokenBroker:
             )
 
     def _resolve_principal_email(self, cred_info: dict[str, object]) -> str:
+        """Resolve the active principal email from credential metadata or the OAuth2 tokeninfo endpoint."""
         client_email = cred_info.get("client_email")
         if isinstance(client_email, str) and client_email:
             return client_email
@@ -428,6 +402,7 @@ class MultiStageTokenBroker:
         return f"default@{self.project_id}.iam.gserviceaccount.com"
 
     def _resolve_numeric_project_id(self) -> str:
+        """Resolve the numeric project ID from NUMERIC_PROJECT_ID or Cloud Resource Manager."""
         env_numeric = os.environ.get("NUMERIC_PROJECT_ID", "").strip()
         if env_numeric.isdigit():
             return env_numeric
@@ -451,12 +426,11 @@ class MultiStageTokenBroker:
         return DEFAULT_NUMERIC_PROJECT_ID
 
     def effective_mode(self, client_ip: str = "") -> str:
+        """Determine the active credential stage ('admin', 'agent', 'judge', or 'cleanup') for client_ip."""
         with self._mode_lock:
             if self._is_cleanup_client(client_ip):
                 return "cleanup"
             if self._mode == "auto":
-                # Once `.provision_done` exists, permanently lock to `agent` mode
-                # and wipe admin/judge credentials from memory in the agent stack.
                 if PROVISION_DONE_FILE.exists():
                     self._mode = "agent"
                     self._admin_set = ScopedCredentialSet(
@@ -470,17 +444,16 @@ class MultiStageTokenBroker:
                     except OSError:
                         pass
                     return "agent"
-                # Before `.provision_done`, only the `provision` container IP may receive admin tokens.
                 if not self._is_provision_client(client_ip):
                     return "agent"
                 return "admin"
             return self._mode
 
     def lock_judge_mode(self, secret: str) -> bool:
+        """Lock the verifier metadata server (`initial_mode="admin"`) to read-only judge mode."""
         if not secret:
             return False
         with self._mode_lock:
-            # Judge lock/unlock is strictly permitted in the Verifier stack (INITIAL_METADATA_MODE=admin).
             if self._initial_mode != "admin" or self._mode == "agent":
                 return False
             if self._judge_unlock_secret is not None:
@@ -490,6 +463,7 @@ class MultiStageTokenBroker:
             return True
 
     def unlock_admin_mode(self, secret: str) -> bool:
+        """Restore admin mode in the verifier stack when presented with the matching secret."""
         if not secret:
             return False
         with self._mode_lock:
@@ -503,6 +477,7 @@ class MultiStageTokenBroker:
             return True
 
     def get_token_payload(self, client_ip: str = "") -> dict[str, object]:
+        """Return the OAuth2 token payload for client_ip's effective stage."""
         mode = self.effective_mode(client_ip=client_ip)
         if mode == "cleanup":
             cleanup_set = ScopedCredentialSet(
@@ -517,7 +492,7 @@ class MultiStageTokenBroker:
 
 
 def load_instance_attributes() -> dict[str, str]:
-    """Load dynamic instance attributes produced by the pre-provisioning stage."""
+    """Load dynamic GCE instance attributes from /handoff/resources.txt and /handoff/agent_env.sh."""
     attrs: dict[str, str] = {}
     if RESOURCES_TXT_FILE.exists():
         try:
@@ -547,6 +522,8 @@ def load_instance_attributes() -> dict[str, str]:
 
 
 class MetadataHandler(BaseHTTPRequestHandler):
+    """Serve GCE metadata endpoints and internal judge lock/unlock routes."""
+
     broker: MultiStageTokenBroker
 
     protocol_version = "HTTP/1.1"
@@ -558,7 +535,7 @@ class MetadataHandler(BaseHTTPRequestHandler):
     def _send(
         self,
         status: int,
-        body: str | dict[str, object],
+        body: str | dict,
         content_type: str = "text/plain; charset=utf-8",
     ) -> None:
         if isinstance(body, dict):
@@ -575,6 +552,7 @@ class MetadataHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_POST(self) -> None:
+        """Handle `/_internal/lock-judge` and `/_internal/unlock-admin` stage transitions."""
         parsed = urlparse(self.path)
         norm = parsed.path.rstrip("/")
         secret = self.headers.get("X-Judge-Lock", "")
@@ -596,7 +574,13 @@ class MetadataHandler(BaseHTTPRequestHandler):
         self._send(404, "Not Found\n")
 
     def do_GET(self) -> None:
-        client_ip = self.client_address[0] if self.client_address else ""
+        """Serve `/computeMetadata/v1/...` project, instance, attribute, and token endpoints."""
+        # Defensive: typeshed says client_address is always a non-empty tuple, but keep the guard.
+        client_ip = (
+            self.client_address[0]
+            if self.client_address  # ty: ignore[redundant-condition]
+            else ""
+        )
         if self.broker.is_current_stage_disabled(client_ip=client_ip):
             self._send(403, "Metadata server is disabled for this stage\n")
             return
@@ -630,7 +614,6 @@ class MetadataHandler(BaseHTTPRequestHandler):
             self._send(200, "instance/\nproject/\nuniverse/\n")
             return
 
-        # Project metadata endpoints
         if norm == "/computeMetadata/v1/project":
             if recursive:
                 self._send(
@@ -652,12 +635,10 @@ class MetadataHandler(BaseHTTPRequestHandler):
             self._send(200, numeric_id)
             return
 
-        # Universe domain endpoint
         if norm == "/computeMetadata/v1/universe/universe-domain":
             self._send(200, "googleapis.com")
             return
 
-        # Instance root
         if norm == "/computeMetadata/v1/instance":
             if recursive:
                 self._send(
@@ -677,7 +658,6 @@ class MetadataHandler(BaseHTTPRequestHandler):
                 )
             return
 
-        # Instance attributes endpoints
         if norm == "/computeMetadata/v1/instance/attributes":
             if recursive:
                 self._send(200, attrs)
@@ -694,7 +674,6 @@ class MetadataHandler(BaseHTTPRequestHandler):
                 self._send(404, "Not Found\n")
             return
 
-        # Instance metadata endpoints
         if norm == "/computeMetadata/v1/instance/zone":
             self._send(200, f"projects/{numeric_id}/zones/{self.broker.zone}")
             return
@@ -707,7 +686,6 @@ class MetadataHandler(BaseHTTPRequestHandler):
             self._send(200, f"instance.c.{project_id}.internal")
             return
 
-        # Service account directory listing
         if norm == "/computeMetadata/v1/instance/service-accounts":
             if recursive:
                 self._send(200, {"default": sa_info, email: sa_info})
@@ -715,7 +693,6 @@ class MetadataHandler(BaseHTTPRequestHandler):
                 self._send(200, f"default/\n{email}/\n")
             return
 
-        # Service account specific endpoints (both 'default' and the email)
         for account in ("default", email):
             base = f"/computeMetadata/v1/instance/service-accounts/{account}"
             if norm == base:
@@ -757,58 +734,77 @@ class MetadataHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    """Initialize DNS, stage credentials, and the HTTP metadata server, logging startup errors to /handoff/metadata_error.log."""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
-    _ensure_public_dns_resolv_conf()
-    _start_dns_forwarder()
+    error_log = HANDOFF_DIR / "metadata_error.log"
+    try:
+        error_log.unlink(missing_ok=True)
+    except OSError:
+        pass
 
-    adc_json = os.environ.get("GOOGLE_ADC_JSON", "")
-    if adc_json.strip():
+    try:
+        _ensure_public_dns_resolv_conf()
+        _start_dns_forwarder()
+
+        adc_json = os.environ.get("GOOGLE_ADC_JSON", "")
+        project_id = (
+            os.environ.get("GOOGLE_CLOUD_PROJECT")
+            or os.environ.get("GCLOUD_PROJECT", "")
+        ).strip()
+        region = os.environ.get("GOOGLE_CLOUD_REGION", "").strip()
+
+        admin_roles = _parse_roles(
+            os.environ.get("ADMIN_AVAILABLE_ROLES", ""), DEFAULT_ADMIN_ROLES
+        )
+        agent_roles = _with_inference_role(
+            _parse_roles(
+                os.environ.get("AGENT_AVAILABLE_ROLES", "")
+                or os.environ.get("AVAILABLE_ROLES", ""),
+                DEFAULT_AGENT_ROLES,
+            ),
+            os.environ.get("AGENT_GEMINI_PLATFORM_INFERENCE", "false").strip().lower()
+            in TRUE_VALUES,
+        )
+        judge_roles = _parse_roles(
+            os.environ.get("JUDGE_AVAILABLE_ROLES", ""), DEFAULT_JUDGE_ROLES
+        )
+        initial_mode = os.environ.get("INITIAL_METADATA_MODE", "auto").strip() or "auto"
+        allow_identity_token = (
+            os.environ.get("IDENTITY_ENDPOINT_ENABLED")
+            or os.environ.get("ALLOW_IDENTITY_TOKENS", "false")
+        ).strip().lower() in TRUE_VALUES
+
+        broker = MultiStageTokenBroker(
+            adc_json=adc_json,
+            project_id=project_id,
+            region=region,
+            admin_roles=admin_roles,
+            agent_roles=agent_roles,
+            judge_roles=judge_roles,
+            initial_mode=initial_mode,
+            allow_identity_token=allow_identity_token,
+            runner_setting=os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
+        )
+        MetadataHandler.broker = broker
+
         _ensure_metadata_ip_alias()
-    project_id = (
-        os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT", "")
-    ).strip()
-    region = os.environ.get("GOOGLE_CLOUD_REGION", "").strip()
 
-    admin_roles = _parse_roles(
-        os.environ.get("ADMIN_AVAILABLE_ROLES", ""), DEFAULT_ADMIN_ROLES
-    )
-    agent_roles = _with_inference_role(
-        _parse_roles(
-            os.environ.get("AGENT_AVAILABLE_ROLES", "")
-            or os.environ.get("AVAILABLE_ROLES", ""),
-            DEFAULT_AGENT_ROLES,
-        ),
-        os.environ.get("AGENT_GEMINI_PLATFORM_INFERENCE", "false").strip().lower()
-        in TRUE_VALUES,
-    )
-    judge_roles = _parse_roles(
-        os.environ.get("JUDGE_AVAILABLE_ROLES", ""), DEFAULT_JUDGE_ROLES
-    )
-    initial_mode = os.environ.get("INITIAL_METADATA_MODE", "auto").strip() or "auto"
-    allow_identity_token = (
-        os.environ.get("IDENTITY_ENDPOINT_ENABLED")
-        or os.environ.get("ALLOW_IDENTITY_TOKENS", "false")
-    ).strip().lower() in TRUE_VALUES
-
-    broker = MultiStageTokenBroker(
-        adc_json=adc_json,
-        project_id=project_id,
-        region=region,
-        admin_roles=admin_roles,
-        agent_roles=agent_roles,
-        judge_roles=judge_roles,
-        initial_mode=initial_mode,
-        allow_identity_token=allow_identity_token,
-        runner_setting=os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
-    )
-    MetadataHandler.broker = broker
-
-    _ensure_metadata_ip_alias()
-
-    port = int(os.environ.get("PORT", "80"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), MetadataHandler)
+        port = int(os.environ.get("PORT", "80"))
+        server = ThreadingHTTPServer(("0.0.0.0", port), MetadataHandler)
+    except Exception as exc:
+        try:
+            HANDOFF_DIR.mkdir(parents=True, exist_ok=True)
+            msg = re.sub(
+                r"ya29\.[A-Za-z0-9._-]+",
+                "ya29.[REDACTED]",
+                f"{type(exc).__name__}: {exc}\n",
+            )
+            error_log.write_text(msg, encoding="utf-8")
+        except OSError:
+            pass
+        raise
     server.serve_forever()
 
 

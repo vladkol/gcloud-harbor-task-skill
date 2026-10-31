@@ -1,25 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 3.2: Antigravity SDK LLM-as-a-Judge Trajectory & Cloud State Analyzer.
-
-Uses Google Antigravity SDK in Standard Mode (Project & Location with ADC)
-against Gemini platform (f.k.a. "Vertex AI") (`gemini-4-argon` with `ThinkingLevel.LOW`).
-Runs as the unprivileged `judge` Linux user (`uid=1001`):
-- OS-level read-only access to `/tests/instruction.md`, `/tests/rubric.md`,
-  `/logs/agent/`, `/workspace/`, and `/handoff/`.
-- OS-level write access to `/judge_workspace` (and `/home/judge`).
-- Read-only `gcloud` CLI access via metadata server locked to JUDGE_AVAILABLE_ROLES.
-- Produces:
-  1. `judge_report.json` (structured verdict, criteria scores, and token usage)
-  2. `judge_trajectory.json` (full judge tool-call trajectory and per-step token usage)
-  3. `trajectory_analysis.md` (narrative markdown report covering the problem,
-     obstacles faced, discoveries made, tools & techniques used, result, and
-     judge token usage)
-- Retries transient model-API failures. The SDK retries 429/503 responses on its
-  own, but a dropped connection (for example an HTTP/2 GOAWAY with
-  `server_shutting_down`) ends the session with a terminal error, so the whole
-  judge session is restarted with exponential backoff, for up to
-  `JUDGE_RETRY_MAX_WAIT_SEC` seconds of total waiting (default 180).
-"""
+"""Evaluate agent trajectories and live cloud state with the Antigravity SDK LLM-as-a-Judge."""
 
 from __future__ import annotations
 
@@ -53,6 +33,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _coerce_str(v: Any) -> str:
+    """Coerce a raw model field value (str, list, dict, or None) into a markdown string."""
     if v is None:
         return ""
     if isinstance(v, str):
@@ -67,6 +48,8 @@ def _coerce_str(v: Any) -> str:
 
 
 class CriterionScore(BaseModel):
+    """Represent the score, weight, and evidence for a single evaluation criterion."""
+
     name: str
     score: float = Field(ge=0.0, le=1.0)
     weight: float = Field(default=1.0, ge=0.0)
@@ -79,6 +62,8 @@ class CriterionScore(BaseModel):
 
 
 class TrajectoryNarrative(BaseModel):
+    """Capture the structured 5-part narrative analysis of the agent's trajectory."""
+
     problem: str = ""
     obstacles_faced: str = ""
     discoveries_made: str = ""
@@ -99,6 +84,8 @@ class TrajectoryNarrative(BaseModel):
 
 
 class JudgeTokenUsage(BaseModel):
+    """Track cumulative prompt, cached, output, and thinking token usage across attempts."""
+
     prompt_token_count: int = 0
     cached_content_token_count: int = 0
     candidates_token_count: int = 0
@@ -109,6 +96,8 @@ class JudgeTokenUsage(BaseModel):
 
 
 class JudgeVerdict(BaseModel):
+    """Represent the structured LLM judge verdict, criteria scores, token usage, and run context."""
+
     judge_score: float = Field(ge=0.0, le=1.0)
     passed: bool = False
     summary: str = ""
@@ -117,8 +106,6 @@ class JudgeVerdict(BaseModel):
         default_factory=TrajectoryNarrative
     )
     token_usage: JudgeTokenUsage = Field(default_factory=JudgeTokenUsage)
-    # The `harbor run` command line and non-secret environment of this trial
-    # (/handoff/run_context.json from cloud_build_runner.py), if available.
     run_context: dict[str, Any] | None = None
 
     @field_validator("summary", mode="before")
@@ -139,6 +126,7 @@ class JudgeVerdict(BaseModel):
 
 
 def _fetch_project_from_metadata() -> str:
+    """Fetch the active project ID from the GCE metadata server."""
     req = urllib.request.Request(
         "http://metadata.google.internal/computeMetadata/v1/project/project-id",
         headers={"Metadata-Flavor": "Google"},
@@ -147,13 +135,8 @@ def _fetch_project_from_metadata() -> str:
         return resp.read().decode("utf-8").strip()
 
 
-# Bound per-request SDK retries so an internal 429/503 loop cannot sleep for
-# more than ~30s before yielding control to the outer session retry loop.
 _SDK_API_MAX_RETRIES = 6
 
-# Failures worth retrying. Some never reach an HTTP status: an HTTP/2 GOAWAY
-# ("server_shutting_down") drops the connection mid-request, and the SDK reports
-# it as a terminal error instead of retrying it.
 _TRANSIENT_ERROR_RE = re.compile(
     r"GOAWAY|server_shutting_down|\bUNAVAILABLE\b|Service Unavailable"
     r"|RESOURCE_EXHAUSTED|Too Many Requests|Bad Gateway|Gateway Timeout"
@@ -167,7 +150,7 @@ _T = TypeVar("_T")
 
 
 def _is_transient_error(exc: BaseException) -> bool:
-    """True if `exc`, or any exception in its cause/context chain, looks transient."""
+    """Return True if exc or its cause chain matches a transient HTTP, timeout, or HTTP/2 GOAWAY failure."""
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
@@ -188,7 +171,7 @@ def _retry_delays(
     jitter: float = 0.2,
     rng: Callable[[], float] = random.random,
 ) -> list[float]:
-    """Exponential backoff delays (with +/- `jitter` fraction) that sum to `max_total_wait`."""
+    """Compute exponential backoff delays with jitter that sum to at most max_total_wait."""
     delays: list[float] = []
     total = 0.0
     n = 0
@@ -212,13 +195,7 @@ async def _retry_transient(
     jitter: float = 0.2,
     rng: Callable[[], float] = random.random,
 ) -> tuple[_T, int]:
-    """Calls `fn(attempt)` until it succeeds, retrying transient errors with backoff.
-
-    Non-transient errors are raised immediately. Transient errors (including a
-    stalled attempt that exceeds `attempt_timeout` seconds) are raised once the
-    total waiting time would exceed `max_total_wait` seconds.
-    Returns `(result, attempts)`.
-    """
+    """Invoke fn(attempt) and retry transient errors with exponential backoff up to max_total_wait."""
     delays = iter(_retry_delays(max_total_wait, jitter=jitter, rng=rng))
     attempt = 0
     while True:
@@ -246,6 +223,7 @@ async def _retry_transient(
 
 
 def _env_float(name: str, default: float) -> float:
+    """Read a non-negative float environment variable, falling back to default."""
     try:
         return max(0.0, float(os.environ.get(name, "") or default))
     except ValueError:
@@ -253,11 +231,11 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _extract_json_verdict(text: str) -> JudgeVerdict:
+    """Extract and validate a JudgeVerdict JSON object from the model response."""
     decoder = json.JSONDecoder(strict=False)
     start_positions: list[int] = []
     seen_positions: set[int] = set()
 
-    # 1. Prioritize `{` immediately following ```json or ``` fences (last to first).
     for match in reversed(
         list(re.finditer(r"```(?:json)?\s*\{", text, flags=re.IGNORECASE))
     ):
@@ -266,7 +244,6 @@ def _extract_json_verdict(text: str) -> JudgeVerdict:
             seen_positions.add(brace_pos)
             start_positions.append(brace_pos)
 
-    # 2. Try every `{` in reverse order using a balanced JSON parser.
     for match in reversed(list(re.finditer(r"\{", text))):
         brace_pos = match.start()
         if brace_pos not in seen_positions:
@@ -289,6 +266,7 @@ def _extract_json_verdict(text: str) -> JudgeVerdict:
 
 
 def _resolve_instruction_path(preferred: Path) -> Path | None:
+    """Locate instruction.md from the preferred path or the /handoff fallback."""
     for candidate in (preferred, Path("/handoff/instruction.md")):
         if candidate.exists():
             return candidate
@@ -308,7 +286,7 @@ def _load_run_context(path: Path = RUN_CONTEXT_PATH) -> dict[str, Any] | None:
 
 
 def _render_run_context_md(run_context: dict[str, Any] | None) -> list[str]:
-    """Markdown section with the exact harbor command line and non-secret environment."""
+    """Render the Markdown section for the trial's harbor command line and non-secret environment."""
     lines = ["", "## Run Configuration", ""]
     if not run_context:
         return [*lines, "Not recorded (no `/handoff/run_context.json`).", ""]
@@ -420,6 +398,7 @@ async def run_judge(
     judge_trajectory_path: Path,
     analysis_path: Path,
 ) -> JudgeVerdict:
+    """Execute the LLM-as-a-Judge session as the unprivileged judge user and write evaluation artifacts."""
     logging.getLogger().setLevel(logging.ERROR)
 
     judge_workspace.mkdir(parents=True, exist_ok=True)
@@ -447,7 +426,8 @@ async def run_judge(
         "high": ThinkingLevel.HIGH,
     }
     thinking_raw = os.environ.get("JUDGE_THINKING_LEVEL", "low").strip().lower()
-    thinking_level = thinking_map.get(thinking_raw, ThinkingLevel.LOW)
+    thinking_name = thinking_raw if thinking_raw in thinking_map else "low"
+    thinking_level = thinking_map[thinking_name]
 
     rubric_text = rubric_path.read_text(encoding="utf-8")
     resolved_instruction = _resolve_instruction_path(instruction_path)
@@ -535,14 +515,14 @@ async def run_judge(
 
     print(
         f"[Stage 3.2] Running Antigravity SDK Judge (user={os.environ.get('USER', 'unknown')}, "
-        f"uid={os.getuid()}, model={model_name}, thinking_level={thinking_level.value}, "
+        f"uid={os.getuid()}, model={model_name}, thinking_level={thinking_name}, "
         f"project={project_id}, location={location}, "
         f"attempt_timeout={attempt_timeout:.0f}s, retry_max_wait={max_retry_wait:.0f}s)...",
         flush=True,
     )
 
     async def _judge_session(attempt: int) -> tuple[str, list[dict[str, Any]]]:
-        # Each attempt starts a fresh session: a terminal SDK error cannot be resumed.
+        """Run a single fresh judge agent session and accumulate billed token usage."""
         config = LocalAgentConfig(
             model=model_name,
             vertex=True,
@@ -606,7 +586,6 @@ async def run_judge(
                         )
                         await _drain_turn()
                 finally:
-                    # Tokens spent on failed attempts are still billed: accumulate.
                     total_um = getattr(agent.conversation, "total_usage", None)
                     if total_um is not None:
                         token_usage.prompt_token_count += (
@@ -642,14 +621,16 @@ async def run_judge(
 
     judge_trajectory_path.parent.mkdir(parents=True, exist_ok=True)
     judge_trajectory_path.write_text(
-        json.dumps(
-            {
-                "model": model_name,
-                "token_usage": token_usage.model_dump(),
-                "failed_attempts": failed_attempts,
-                "steps": steps_log,
-            },
-            indent=2,
+        _redact_tokens(
+            json.dumps(
+                {
+                    "model": model_name,
+                    "token_usage": token_usage.model_dump(),
+                    "failed_attempts": failed_attempts,
+                    "steps": steps_log,
+                },
+                indent=2,
+            )
         )
     )
 
@@ -658,14 +639,14 @@ async def run_judge(
     verdict.run_context = _load_run_context()
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(verdict.model_dump_json(indent=2))
+    report_path.write_text(_redact_tokens(verdict.model_dump_json(indent=2)))
 
     existing_md = (
         analysis_path.read_text(encoding="utf-8") if analysis_path.exists() else None
     )
     rendered_md = _render_trajectory_analysis_md(verdict, model_name, existing_md)
     analysis_path.parent.mkdir(parents=True, exist_ok=True)
-    analysis_path.write_text(rendered_md, encoding="utf-8")
+    analysis_path.write_text(_redact_tokens(rendered_md), encoding="utf-8")
 
     print(
         f"[Stage 3.2] Judge verdict: score={verdict.judge_score:.2f}, "
@@ -682,7 +663,13 @@ async def run_judge(
     return verdict
 
 
+def _redact_tokens(text: str) -> str:
+    """Redact Google OAuth2 access tokens before persisting judge artifacts."""
+    return re.sub(r"ya29\.[A-Za-z0-9._-]+", "ya29.[REDACTED]", text)
+
+
 def main() -> None:
+    """Parse CLI arguments and run the Stage 3.2 LLM judge."""
     parser = argparse.ArgumentParser(description="Run Antigravity SDK LLM-as-a-Judge")
     parser.add_argument(
         "--rubric",
@@ -750,12 +737,14 @@ def main() -> None:
             run_context=_load_run_context(),
         )
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        args.report_path.write_text(fallback.model_dump_json(indent=2))
+        args.report_path.write_text(_redact_tokens(fallback.model_dump_json(indent=2)))
         args.analysis_path.parent.mkdir(parents=True, exist_ok=True)
         args.analysis_path.write_text(
-            f"# Agent Trajectory & Evaluation Analysis\n\nJudge execution error: `{exc}`\n"
-            + "\n".join(_render_run_context_md(fallback.run_context))
-            + "\n",
+            _redact_tokens(
+                f"# Agent Trajectory & Evaluation Analysis\n\nJudge execution error: `{exc}`\n"
+                + "\n".join(_render_run_context_md(fallback.run_context))
+                + "\n"
+            ),
             encoding="utf-8",
         )
         sys.exit(1)

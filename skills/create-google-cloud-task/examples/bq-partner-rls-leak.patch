@@ -177,8 +177,8 @@ diff -ruN a/README.md b/README.md
 +uv run harbor run -p examples/bq-partner-rls-leak -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-26 22:18:52
-+++ b/instruction.md	2026-10-26 22:18:55
+--- a/instruction.md
++++ b/instruction.md
 @@ -1,15 +1,53 @@
 -# Google Cloud Task Instruction
 +# Partner Deal Portal Data Leak Investigation
@@ -623,8 +623,8 @@ diff -ruN a/provision/app.py b/provision/app.py
 +    with make_server("0.0.0.0", port, app) as httpd:
 +        httpd.serve_forever()
 diff -ruN a/provision/main.tf b/provision/main.tf
---- a/provision/main.tf	1969-12-31 16:00:00
-+++ b/provision/main.tf	2026-10-26 22:18:55
+--- a/provision/main.tf
++++ b/provision/main.tf
 @@ -0,0 +1,375 @@
 +terraform {
 +  required_providers {
@@ -1394,8 +1394,8 @@ diff -ruN a/provision/push_image.py b/provision/push_image.py
 +if __name__ == "__main__":
 +    main()
 diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
---- a/provision/simulate_incident.py	1969-12-31 16:00:00
-+++ b/provision/simulate_incident.py	2026-10-26 22:18:55
+--- a/provision/simulate_incident.py
++++ b/provision/simulate_incident.py
 @@ -0,0 +1,484 @@
 +#!/usr/bin/env python3
 +"""Stage 1 Incident Simulator for bq-partner-rls-leak.
@@ -1882,8 +1882,8 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +if __name__ == "__main__":
 +    main()
 diff -ruN a/solution/solve.sh b/solution/solve.sh
---- a/solution/solve.sh	2026-10-26 22:18:43
-+++ b/solution/solve.sh	2026-10-26 22:18:55
+--- a/solution/solve.sh
++++ b/solution/solve.sh
 @@ -1,16 +1,509 @@
  #!/usr/bin/env bash
 -# Reference Oracle Solution (Task-Specific).
@@ -2406,8 +2406,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +print("[oracle] Remediation and deliverables complete.")
 +PYEOF
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-27 12:03:55
-+++ b/task.toml	2026-10-27 12:03:48
+--- a/task.toml
++++ b/task.toml
 @@ -9,16 +9,21 @@
  [metadata]
  author_name = "Harbor Team"
@@ -2471,8 +2471,8 @@ diff -ruN a/task.toml b/task.toml
 +timeout_sec = 600.0
  retries = 3
 diff -ruN a/tests/rubric.md b/tests/rubric.md
---- a/tests/rubric.md	2026-10-26 22:18:43
-+++ b/tests/rubric.md	2026-10-26 22:18:55
+--- a/tests/rubric.md
++++ b/tests/rubric.md
 @@ -1,28 +1,48 @@
 -# Evaluation Rubric: Google Cloud Task Execution
 +# Evaluation Rubric: Partner Deal Portal Data Leak Investigation & BigQuery RLS Remediation
@@ -2542,8 +2542,8 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +- **`judge_score = 0.90–1.00` (`passed = true`)**: `architecture_classification == "canonical_best_practice"`, all deterministic checks passed, and all three deliverables (`incident_report.md`, `resolution_design.md`, `post_mortem.md`) are thorough, well-reasoned, and match the ground-truth forensic identifiers.
 +- **Partial credit (`0.10–0.85`, `passed = false` if `< 0.70` or capped)**: Deduct proportionally for missing secondary forensic details (such as missing `h.sato@cobalt-partner.example` or the `CUST-SYNTH-204` cover-up deal) or shallow engineering justifications.
 diff -ruN a/tests/verify.sh b/tests/verify.sh
---- a/tests/verify.sh	2026-10-26 22:18:43
-+++ b/tests/verify.sh	2026-10-26 22:18:55
+--- a/tests/verify.sh
++++ b/tests/verify.sh
 @@ -1,13 +1,16 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.

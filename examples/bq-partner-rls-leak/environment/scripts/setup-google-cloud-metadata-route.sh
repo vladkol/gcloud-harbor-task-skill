@@ -137,9 +137,18 @@ while True:
 ' "${target_ip}" </dev/null >/dev/null 2>&1 &
 }
 
+dump_metadata_error() {
+  [ -s /handoff/metadata_error.log ] && cat /handoff/metadata_error.log >&2 || true
+}
+
 missing_dns=0
 blocked_route=0
 for _ in $(seq 1 720); do
+  if [ -s /handoff/metadata_error.log ]; then
+    echo "ERROR: metadata sidecar failed during startup:" >&2
+    dump_metadata_error
+    exit 1
+  fi
   META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
   if [ -n "${META_IP}" ]; then
     missing_dns=0
@@ -177,6 +186,7 @@ for _ in $(seq 1 720); do
     missing_dns=$((missing_dns + 1))
     if [ "${missing_dns}" -ge 20 ]; then
       echo "ERROR: metadata sidecar is not running (DNS resolution for 'metadata' failed)." >&2
+      dump_metadata_error
       exit 1
     fi
   fi
@@ -184,4 +194,5 @@ for _ in $(seq 1 720); do
 done
 
 echo "ERROR: timed out waiting for metadata sidecar to respond." >&2
+dump_metadata_error
 exit 1

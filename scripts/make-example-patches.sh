@@ -19,8 +19,16 @@ CHECK=false
 
 # Copy a task tree without shared infrastructure, caches, or OS junk.
 copy_task_files() {
-  rsync -a --exclude __pycache__ --exclude .DS_Store \
-    --exclude '/environment/' --exclude '/tests/docker-compose.yaml' --exclude '/tests/resources/' \
+  rsync -a \
+    --exclude __pycache__ \
+    --exclude .DS_Store \
+    --exclude .ruff_cache \
+    --exclude .pytest_cache \
+    --exclude .mypy_cache \
+    --exclude .terraform \
+    --exclude '/environment/' \
+    --exclude '/tests/docker-compose.yaml' \
+    --exclude '/tests/resources/' \
     "$1/" "$2/"
 }
 
@@ -47,15 +55,16 @@ EOF
 }
 
 make_patch() {
-  local task_dir="$1" out_file="$2" task tmp
+  local task_dir="$1" out_file="$2" task tmp tab
   task="$(basename "${task_dir}")"
+  tab=$'\t'
   tmp="$(mktemp -d)"
   mkdir -p "${tmp}/a" "${tmp}/b"
   copy_task_files "${TEMPLATE}" "${tmp}/a"
   copy_task_files "${task_dir}" "${tmp}/b"
   {
     header "${task}"
-    (cd "${tmp}" && diff -ruN a b | sed -E 's/^((\+\+\+|---) [^\t]+)\t.*$/\1/') || true
+    (cd "${tmp}" && diff -ruN a b | sed -E "s/^((\+\+\+|---) [^${tab}]+)${tab}.*\$/\1/") || true
   } >"${out_file}"
   rm -rf "${tmp}"
 }
@@ -71,8 +80,34 @@ roundtrip() {
   mkdir -p "${tmp}/expected"
   copy_task_files "${task_dir}" "${tmp}/expected"
   local rc=0
-  diff -r -q "${tmp}/expected" "${tmp}/task" >/dev/null || rc=1
+  if ! diff -r -q "${tmp}/expected" "${tmp}/task" >&2; then
+    rc=1
+  fi
   rm -rf "${tmp}"
+  return "${rc}"
+}
+
+check_readme_index() {
+  local readme="${PATCHES}/README.md" rc=0 p name
+  [ -f "${readme}" ] || {
+    echo "MISSING: ${readme}" >&2
+    return 1
+  }
+  for p in "${PATCHES}"/*.patch; do
+    name="$(basename "${p}")"
+    if ! grep -qF "[\`${name}\`](${name})" "${readme}"; then
+      echo "MISSING IN README: ${name} has no row in ${readme#"${ROOT}/"}" >&2
+      rc=1
+    fi
+  done
+  # shellcheck disable=SC2016
+  while IFS= read -r name; do
+    [ -n "${name}" ] || continue
+    if [ ! -f "${PATCHES}/${name}" ]; then
+      echo "STALE IN README: ${name} is listed in ${readme#"${ROOT}/"} but does not exist" >&2
+      rc=1
+    fi
+  done < <(sed -nE 's/^\| \[`([^`]+\.patch)`\].*/\1/p' "${readme}")
   return "${rc}"
 }
 
@@ -95,15 +130,22 @@ for task_dir in "${ROOT}"/examples/*/; do
 done
 
 if "${CHECK}"; then
-  [ "${status}" -eq 0 ] && echo "OK: example patches are up to date and round-trip to examples/."
+  check_readme_index || status=1
+  [ "${status}" -eq 0 ] && echo "OK: example patches are up to date, indexed in README.md, and round-trip to examples/."
   exit "${status}"
 fi
 
 mkdir -p "${PATCHES}"
 find "${PATCHES}" -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
 cp "${generated}"/*.patch "${PATCHES}/"
+count=0
 for p in "${PATCHES}"/*.patch; do
   task="$(basename "${p}" .patch)"
-  roundtrip "${ROOT}/examples/${task}" "${p}" || { echo "BROKEN: ${task}.patch does not round-trip" >&2; exit 1; }
+  roundtrip "${ROOT}/examples/${task}" "${p}" || {
+    echo "BROKEN: ${task}.patch does not round-trip" >&2
+    exit 1
+  }
+  count=$((count + 1))
 done
-echo "Wrote $(ls "${PATCHES}"/*.patch | wc -l | tr -d ' ') patches to ${PATCHES#"${ROOT}/"} (all round-trip)."
+check_readme_index || exit 1
+echo "Wrote ${count} patches to ${PATCHES#"${ROOT}/"} (all round-trip)."

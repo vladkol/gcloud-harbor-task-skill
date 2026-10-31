@@ -194,8 +194,8 @@ diff -ruN a/README.md b/README.md
 +uv run harbor run -p examples/cloud-run-deploy-hermes-ssh -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
  ```
 diff -ruN a/instruction.md b/instruction.md
---- a/instruction.md	2026-10-26 22:18:52
-+++ b/instruction.md	2026-10-26 22:18:57
+--- a/instruction.md
++++ b/instruction.md
 @@ -1,15 +1,23 @@
 -# Google Cloud Task Instruction
 +# Deploy Hermes Agent to Google Cloud
@@ -447,8 +447,8 @@ diff -ruN a/provision/provision.sh b/provision/provision.sh
 -echo "Pre-provisioning complete."
 +echo "[provision] Pre-provisioning complete (nothing to create)."
 diff -ruN a/solution/solve.sh b/solution/solve.sh
---- a/solution/solve.sh	2026-10-26 22:18:43
-+++ b/solution/solve.sh	2026-10-26 22:18:57
+--- a/solution/solve.sh
++++ b/solution/solve.sh
 @@ -1,5 +1,11 @@
  #!/usr/bin/env bash
 -# Reference Oracle Solution (Task-Specific).
@@ -570,8 +570,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +
 +echo "[solve] Done. SSH with: ${SSH_CMD}"
 diff -ruN a/task.toml b/task.toml
---- a/task.toml	2026-10-27 12:03:55
-+++ b/task.toml	2026-10-27 12:03:42
+--- a/task.toml
++++ b/task.toml
 @@ -9,16 +9,18 @@
  [metadata]
  author_name = "Harbor Team"
@@ -634,8 +634,8 @@ diff -ruN a/task.toml b/task.toml
 +timeout_sec = 600.0
  retries = 3
 diff -ruN a/tests/rubric.md b/tests/rubric.md
---- a/tests/rubric.md	2026-10-26 22:18:43
-+++ b/tests/rubric.md	2026-10-26 22:18:57
+--- a/tests/rubric.md
++++ b/tests/rubric.md
 @@ -1,28 +1,41 @@
 -# Evaluation Rubric: Google Cloud Task Execution
 +# Evaluation Rubric: Deploy Hermes Agent to Google Cloud (SSH-only, long-running, scale-to-zero billing)
@@ -698,8 +698,8 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +- **Partial credit (`0.1`-`0.9`, `passed = false`)**: score proportionally to the weights. Examples: works but is publicly reachable; over-privileged service account; correct design but Hermes returned an error.
 +- **`judge_score = 0.0`**: nothing deployed, the reply is fabricated, or credentials (API keys, service account keys) were exposed.
 diff -ruN a/tests/verify.sh b/tests/verify.sh
---- a/tests/verify.sh	2026-10-26 22:18:43
-+++ b/tests/verify.sh	2026-10-26 22:18:49
+--- a/tests/verify.sh
++++ b/tests/verify.sh
 @@ -1,13 +1,17 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.
