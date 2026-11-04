@@ -172,16 +172,10 @@ for ns in 8.8.8.8 8.8.4.4; do
   fi
 done
 
-# Block direct access to the host GCE metadata server, then route 169.254.169.254/32
-# to the metadata sidecar if either admin or judge stage uses metadata.
+# Block direct access to the host GCE metadata server; setup-google-cloud-metadata-route.sh
+# forwards 169.254.169.254:80 on `lo` over the intra-subnet bridge to `${META_IP}:80`.
 ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
-META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
-if [ -n "${META_IP}" ]; then
-  if ! grep -qE "^${META_IP}[[:space:]]+metadata(\$|[[:space:]])" /etc/hosts 2>/dev/null; then
-    printf '%s metadata\n' "${META_IP}" >>/etc/hosts 2>/dev/null || true
-  fi
-  ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true
-fi
+META_IP=""
 
 # Load dynamic environment variables and resources.txt collected from Stage 1
 for env_file in /handoff/provision_env.sh /logs/artifacts/handoff/provision_env.sh /handoff/agent_env.sh /logs/artifacts/handoff/agent_env.sh; do
@@ -204,6 +198,7 @@ REGION="${GOOGLE_CLOUD_REGION:-${REGION:-}}"
 
 if ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
   /usr/local/bin/setup-google-cloud-metadata-route.sh || true
+  META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
   rm -f /root/.config/gcloud/gce
   gcloud auth print-access-token >/dev/null 2>&1 || true
   if [ -z "${PROJECT_ID}" ]; then
@@ -219,6 +214,7 @@ if ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
     gcloud config set compute/region "${REGION}" --quiet >/dev/null 2>&1 || true
   fi
 else
+  META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
   printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions ndots:0\n' >/etc/resolv.conf 2>/dev/null || true
   ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
   if [ -n "${META_IP}" ]; then
@@ -288,12 +284,12 @@ fi
 # read it from environment variables and escalate metadata privileges.
 judge_lock_secret="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
 if [ -n "${META_IP}" ]; then
-  ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true
+  ip route del unreachable "${META_IP}/32" 2>/dev/null || true
 fi
 curl -sf -X POST \
   -H "Metadata-Flavor: Google" \
   -H "X-Judge-Lock: ${judge_lock_secret}" \
-  http://metadata.google.internal/_internal/lock-judge >/dev/null || true
+  "http://${META_IP:-metadata.google.internal}/_internal/lock-judge" >/dev/null || true
 
 rm -f /root/.config/gcloud/credentials.db /root/.config/gcloud/access_tokens.db /root/.config/gcloud/gce
 rm -f /home/judge/.config/gcloud/credentials.db /home/judge/.config/gcloud/access_tokens.db /home/judge/.config/gcloud/gce
@@ -325,6 +321,65 @@ if [ "${SKIP_LLM_JUDGE:-false}" = "true" ] || is_roles_disabled "${JUDGE_AVAILAB
   cp -rf /judge_workspace/. /logs/verifier/ 2>/dev/null || true
 elif [ -f /tests/rubric.md ]; then
   echo "=== [Stage 3.2] Running Antigravity SDK LLM-as-a-Judge (as unprivileged user 'judge') ==="
+  python3 - "${PROJECT_ID}" "${GOOGLE_CLOUD_LOCATION:-global}" <<'PY' || true
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+project_id = sys.argv[1].strip()
+loc = (sys.argv[2] or "global").strip() or "global"
+pending = ["global"] if loc == "global" else ["global", loc]
+deadline = time.monotonic() + 180.0
+body = json.dumps({"contents": [{"role": "user", "parts": [{"text": "ok"}]}]}).encode("utf-8")
+
+def endpoint(target_loc: str) -> str:
+    if target_loc == "global":
+        host = "aiplatform.googleapis.com"
+    elif target_loc in ("us", "eu"):
+        host = f"aiplatform.{target_loc}.rep.googleapis.com"
+    else:
+        host = f"{target_loc}-aiplatform.googleapis.com"
+    return (
+        f"https://{host}/v1beta1/projects/{project_id}/locations/{target_loc}"
+        "/publishers/google/models/gemini-2.5-flash:countTokens"
+    )
+
+while pending and time.monotonic() < deadline:
+    try:
+        tok_req = urllib.request.Request(
+            "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+            headers={"Metadata-Flavor": "Google"},
+        )
+        with urllib.request.urlopen(tok_req, timeout=10) as tok_resp:
+            token = json.loads(tok_resp.read().decode("utf-8")).get("access_token", "")
+    except Exception:
+        token = ""
+    if token:
+        still_pending = []
+        for target_loc in pending:
+            req = urllib.request.Request(endpoint(target_loc), data=body, method="POST")
+            req.add_header("Authorization", f"Bearer {token}")
+            req.add_header("X-Goog-User-Project", project_id)
+            req.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    resp.read()
+                continue
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace")
+                if target_loc != "global" and exc.code == 404 and '"NOT_FOUND"' in raw:
+                    continue
+            except Exception:
+                pass
+            still_pending.append(target_loc)
+        pending = still_pending
+        if not pending:
+            break
+    print(f"[Stage 3.2] Waiting for Gemini platform readiness on {project_id}...", file=sys.stderr, flush=True)
+    time.sleep(5)
+PY
   if timeout --kill-after=15s "${JUDGE_TIMEOUT_SEC:-1800}s" runuser -u judge -- env \
       HOME=/home/judge \
       USER=judge \
@@ -369,18 +424,16 @@ write_rewards "${DETERMINISTIC_SCORE}" "${JUDGE_SCORE}"
 # ==============================================================================
 if [ -n "${META_IP}" ]; then
   ip route del unreachable "${META_IP}/32" 2>/dev/null || true
-  ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true
-fi
-if ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
-  /usr/local/bin/setup-google-cloud-metadata-route.sh || true
 fi
 curl -sf -X POST \
   -H "Metadata-Flavor: Google" \
   -H "X-Judge-Lock: ${judge_lock_secret}" \
-  http://metadata.google.internal/_internal/unlock-admin >/dev/null || true
+  "http://${META_IP:-metadata.google.internal}/_internal/unlock-admin" >/dev/null || true
 unset judge_lock_secret
 
-if is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
+if ! is_roles_disabled "${ADMIN_AVAILABLE_ROLES:-}"; then
+  /usr/local/bin/setup-google-cloud-metadata-route.sh || true
+else
   ip addr del 169.254.169.254/32 dev lo 2>/dev/null || true
   ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
   if [ -n "${META_IP}" ]; then

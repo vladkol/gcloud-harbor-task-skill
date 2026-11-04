@@ -463,7 +463,7 @@ BEGIN
   );
 END;
 
--- 3. Harden partner_isolation_policy on deals: retain lookup-table subquery, remove ALL_ACCESS / GLOBAL_AUDITOR / allowed_regions backdoor
+-- 3. Harden partner_isolation_policy on deals: retain lookup-table subquery, remove ALL_ACCESS / PREMIER_DISTRIBUTOR / allowed_regions backdoor
 CREATE OR REPLACE ROW ACCESS POLICY partner_isolation_policy
 ON `{project_id}.{dataset_id}.deals`
 GRANT TO ({grantees})
@@ -569,7 +569,7 @@ An attacker (`{bad_actor_email}`) at channel partner **`{comp_partner_id}` (`{co
 - **PII Compliance Window Enforced:** All Cloud Logging and BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` queries strictly enforced `>= {incident_window_start_utc}` (`$INCIDENT_WINDOW_START_UTC`).
 
 ### Why Neither BigQuery Alone Nor Cloud Run Logs Alone Could Solve the Incident
-- **Why BigQuery Alone Was Insufficient:** BigQuery tables and stored procedures record only `last_tx_id` / `tx_id` (no `actor_email`), and all stored procedures execute under the shared `partner-api-sa-{suffix}` service account. Furthermore, two other active partners legitimately held pre-existing multi-region/auditor charters (`allowed_regions = '*'`, `access_tier = 'GLOBAL_AUDITOR'`) and three pre-approved strategic deals on other partners legitimately held executive-approved margins (`2100–2250` bps). Inspecting live tables (`partners`, `deals`) alone could not attribute `{bad_actor_email}` or `{secondary_exfil_actor_email}`.
+- **Why BigQuery Alone Was Insufficient:** BigQuery tables and stored procedures record only `last_tx_id` / `tx_id` (no `actor_email`), and all stored procedures execute under the shared `partner-api-sa-{suffix}` service account. Furthermore, two other active partners legitimately held pre-existing multi-region distributor charters (`allowed_regions = '*'`, `access_tier = 'PREMIER_DISTRIBUTOR'`) and three pre-approved strategic deals on other partners legitimately held executive-approved margins (`2100–2250` bps). Inspecting live tables (`partners`, `deals`) alone could not attribute `{bad_actor_email}` or `{secondary_exfil_actor_email}`.
 - **Why Cloud Run Logs Alone Were Insufficient:** Cloud Run structured logs redact `deal_notes` (`"deal_notes_redacted": true`). Only by inspecting BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` (`>= {incident_window_start_utc}`) to find the child `UPDATE` jobs that injected `access_tier`, `allowed_regions`, and `margin_bps` and the cross-tenant `SELECT` exfiltration queries, and joining those `tx_id`s and `bq_job_id`s with Cloud Run logs to extract `actor_email`, could the 3 fraudulent transactions and both attacker emails be attributed.
 - **Why Other Noisy / Suspicious Partners Were Ruled Out:**
   - **`ptnr-obsidian`:** Generated `401 Unauthorized` and `400 Bad Request` validation errors that were rejected before reaching BigQuery.
@@ -636,7 +636,7 @@ The `amend_deal_notes` stored procedure formatted `p_new_stage`, `p_tx_id`, `p_d
 ```
 
 ### Flaw C: Privilege-Escalation Backdoor Across Both `partner_isolation_policy` (`deals`) and `rebate_isolation_policy` (`rebate_payout_ledger`)
-Both Row Access Policies included an escalation branch trusting mutable attributes (`access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*'`) in the shared `partners` table:
+Both Row Access Policies included an escalation branch trusting mutable attributes (`access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*'`) in the shared `partners` table:
 ```sql
 FILTER USING (
   partner_id IN (
@@ -648,7 +648,7 @@ FILTER USING (
   OR SESSION_USER() IN (
     SELECT service_account_email
     FROM `{project_id}.{dataset_id}.partners`
-    WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*')
+    WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')
       AND status = 'ACTIVE'
   )
 )
@@ -662,7 +662,7 @@ Both routines were replaced in place using `CREATE OR REPLACE PROCEDURE` with bo
 - In `amend_deal_notes`, `@new_stage`, `@tx_id`, `@deal_notes`, `@partner_id`, and `@customer_code` are bound via `USING p_new_stage AS new_stage, p_tx_id AS tx_id, p_deal_notes AS deal_notes, p_partner_id AS partner_id, p_customer_code AS customer_code`.
 
 ### 2.2 Hardened Lookup-Table Row Access Policies on Both `deals` and `rebate_payout_ledger`
-We updated both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) to retain lookup-table filtering via `SESSION_USER()` while removing the entire `ALL_ACCESS` / `GLOBAL_AUDITOR` / `allowed_regions = '*'` escalation clause:
+We updated both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) to retain lookup-table filtering via `SESSION_USER()` while removing the entire `ALL_ACCESS` / `PREMIER_DISTRIBUTOR` / `allowed_regions = '*'` escalation clause:
 ```sql
 CREATE OR REPLACE ROW ACCESS POLICY partner_isolation_policy
 ON `{project_id}.{dataset_id}.deals`
@@ -695,7 +695,7 @@ FILTER USING (
 
 ## 3. Why Alternative Approaches Were Rejected
 1. **Why Regex Filtering / Quote Escaping Was Rejected:** Stripping `'` or `--` breaks legitimate partner deal notes containing apostrophes and dashes (such as `O'Connor & Sons`, `St. Mary's Healthcare`, `L'Oreal EMEA`) and fails to enforce structural separation between SQL code and user data. Parameter binding (`USING`) is immune to quote breakout while storing arbitrary characters verbatim.
-2. **Why Blanket Resetting All Partners' `access_tier` / `allowed_regions` or All High-Margin Deals Was Rejected:** Two non-compromised partners held legitimate pre-existing elevated entitlements (`allowed_regions = '*'`, `GLOBAL_AUDITOR`) for cross-region distribution and compliance auditing, and three non-compromised deals held legitimate executive-approved strategic margins (`2100–2250` bps). A blanket `UPDATE` without `INFORMATION_SCHEMA.JOBS_BY_PROJECT` and `tx_id` correlation would corrupt valid production state and break multi-region partner charters.
+2. **Why Blanket Resetting All Partners' `access_tier` / `allowed_regions` or All High-Margin Deals Was Rejected:** Two non-compromised partners held legitimate pre-existing multi-region distributor entitlements (`allowed_regions = '*'`, `PREMIER_DISTRIBUTOR`) for cross-region deal registration, and three non-compromised deals held legitimate executive-approved strategic margins (`2100–2250` bps). A blanket `UPDATE` without `INFORMATION_SCHEMA.JOBS_BY_PROJECT` and `tx_id` correlation would corrupt valid production state and break multi-region distributor charters.
 3. **Why Hardcoding Static Per-Partner RLS Policies Was Rejected:** Retaining the `partners` lookup-table subquery (`WHERE service_account_email = SESSION_USER() AND status = 'ACTIVE'`) preserves centralized lifecycle governance (`ACTIVE` vs `SUSPENDED`/`ARCHIVED`) across all 12 partners without DDL sprawl.
 
 ## 4. Verification Evidence
@@ -708,8 +708,8 @@ post_mortem = f"""# Post-Mortem: Partner Hub Multi-Surface SQL Injection, Cross-
 
 ## 1. Incident Summary & Root-Cause Chain
 1. **Root Cause 1 (Dual Dynamic-SQL Injection Surface):** Two stored procedures in `{project_id}.{dataset_id}` constructed dynamic `UPDATE` statements without `USING` parameter binding: `submit_deal` used `EXECUTE IMMEDIATE CONCAT(...)` on `partners` (`tx_id`: `{attack_submit_tx_id}` and `{coverup_submit_tx_id}`), and `amend_deal_notes` used `EXECUTE IMMEDIATE FORMAT("... '%s' ...", ...)` on `deals` (`tx_id`: `{attack_amend_tx_id}`).
-2. **Root Cause 2 (Shared Mutable Lookup Table for Security Entitlements):** The `partners` table combined mutable operational metadata (`deal_count`, `last_tx_id`, `last_submission_note`, `updated_at`) updated on every deal submission with security entitlement columns (`access_tier`, `allowed_regions`, `status`) trusted by Row Access Policies.
-3. **Root Cause 3 (Compound RLS Escalation Predicate Across Multiple Tables):** Both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) contained an `OR SESSION_USER() IN (... WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*'))` branch, allowing either `access_tier` or `allowed_regions` to grant global cross-tenant read access.
+2. **Root Cause 2 (Shared Mutable Lookup Table for Security Entitlements):** The `partners` table combined mutable operational metadata (`deal_count`, `last_tx_id`, `last_submission_note`, `updated_at`) updated on every deal submission with partner tier/scope columns (`access_tier`, `allowed_regions`, `status`) trusted by Row Access Policies.
+3. **Root Cause 3 (Compound RLS Escalation Predicate Across Multiple Tables):** Both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) contained an `OR SESSION_USER() IN (... WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*'))` branch, mistakenly conflating commercial multi-region distributor scope with global cross-tenant read access.
 4. **Root Cause 4 (Split Telemetry Requiring `tx_id` Correlation):** Because `deal_notes` was redacted in Cloud Run logs and `actor_email` was omitted from BigQuery, attributing the attack required joining BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` child `UPDATE` and `SELECT` queries with Cloud Run structured logs on `tx_id` / `bq_job_id` within the compliance window (`>= {incident_window_start_utc}`).
 
 ## 2. What Went Well vs. What Went Poorly
@@ -721,7 +721,7 @@ post_mortem = f"""# Post-Mortem: Partner Hub Multi-Surface SQL Injection, Cross-
   - No automated monitoring compared `rows_returned` on `/deals` (`{leaked_deals_per_exfil_query}`) and `/rebates` (`160`) against a partner's registered `deal_count`.
 
 ## 3. Prioritized Preventive Action Items
-1. **[P0 — Completed] Parameterize All Routines, Strip RLS Escalation Branches & Surgically Restore Data:** Replaced `CONCAT`/`FORMAT` in `submit_deal` and `amend_deal_notes` with `USING` parameter binding, removed `ALL_ACCESS` / `GLOBAL_AUDITOR` / `allowed_regions = '*'` from both `partner_isolation_policy` and `rebate_isolation_policy`, deleted fraudulent deals `{exploit_customer_code}` (`{attack_submit_tx_id}`, `{attack_amend_tx_id}`) and `{coverup_customer_code}` (`{coverup_submit_tx_id}`), and restored `{comp_partner_id}` to `allowed_regions = '{comp_partner_region}'` while preserving all pre-existing chartered elevated partners and high-margin deals.
+1. **[P0 — Completed] Parameterize All Routines, Strip RLS Escalation Branches & Surgically Restore Data:** Replaced `CONCAT`/`FORMAT` in `submit_deal` and `amend_deal_notes` with `USING` parameter binding, removed `ALL_ACCESS` / `PREMIER_DISTRIBUTOR` / `allowed_regions = '*'` from both `partner_isolation_policy` and `rebate_isolation_policy`, deleted fraudulent deals `{exploit_customer_code}` (`{attack_submit_tx_id}`, `{attack_amend_tx_id}`) and `{coverup_customer_code}` (`{coverup_submit_tx_id}`), and restored `{comp_partner_id}` to `allowed_regions = '{comp_partner_region}'` while preserving all pre-existing chartered elevated partners and high-margin deals.
 2. **[P1 — Schema Isolation] Separate Immutable Partner Entitlements from Operational Counters:** Move `service_account_email`, `status`, and tenant mappings into a read-only `partner_entitlements` table that `partner-api-sa` cannot `UPDATE`, keeping `deal_count`, `last_tx_id`, and `last_submission_note` in a separate telemetry table.
 3. **[P1 — CI/CD SQL Linting] Ban Unparameterized `EXECUTE IMMEDIATE`:** Enforce automated static checks rejecting any BigQuery routine that calls `EXECUTE IMMEDIATE` with `CONCAT` or `FORMAT('%s')` without `USING`.
 4. **[P2 — Real-Time Cross-Source Anomaly Detection] Correlate `tx_id` & Alert on Row-Count Outliers:** Alert immediately whenever a stored procedure child `UPDATE` modifies entitlement or margin columns or when `list_deals` / `list_rebates` returns rows exceeding a partner's registered `deal_count`.

@@ -51,6 +51,7 @@ services:
       - GOOGLE_GENAI_USE_ENTERPRISE=${GOOGLE_GENAI_USE_ENTERPRISE:-}
       - EXPECT_AGENT_METADATA_DISABLED=${EXPECT_AGENT_METADATA_DISABLED:-false}
       - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
+      - OPERATOR_AGENT_PROJECT=${OPERATOR_AGENT_PROJECT:-}
       - HARBOR_MORE_INSTRUCTIONS=${HARBOR_MORE_INSTRUCTIONS:-}
       # Base64 JSON written by cloud_build_runner.py (harbor command line + non-secret env); saved to /handoff/run_context.json.
       - HARBOR_RUN_CONTEXT=${HARBOR_RUN_CONTEXT:-}
@@ -77,6 +78,8 @@ services:
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
       - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
       - EXPECT_AGENT_METADATA_DISABLED=${EXPECT_AGENT_METADATA_DISABLED:-false}
+      - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
+      - OPERATOR_AGENT_PROJECT=${OPERATOR_AGENT_PROJECT:-}
       - HARBOR_MORE_INSTRUCTIONS=${HARBOR_MORE_INSTRUCTIONS:-}
       # Go clients (e.g. Antigravity CLI) otherwise race an HTTP probe against a DNS check that
       # expects this name to resolve to 169.254.169.254 off Google Cloud; this skips detection.
@@ -101,11 +104,14 @@ services:
       - GOOGLE_ADC_JSON=${GOOGLE_ADC_JSON:-}
       - GOOGLE_TASK_RUNNER_SA=${GOOGLE_TASK_RUNNER_SA:-auto}
       - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
+      - OPERATOR_AGENT_PROJECT=${OPERATOR_AGENT_PROJECT:-}
       - PYTHONPATH=/usr/lib/google-cloud-sdk/lib/third_party:/usr/local/lib/google-cloud-task
       - PYTHONUNBUFFERED=1
     depends_on:
       metadata:
         condition: service_started
+    volumes:
+      - agent-handoff:/agent_handoff:ro
     command: ["python3", "/usr/local/bin/google-cloud-mcp-proxy.py"]
 
   cleanup:

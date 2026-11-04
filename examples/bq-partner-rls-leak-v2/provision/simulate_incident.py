@@ -402,12 +402,12 @@ def main() -> None:
     """
     _run_bq_sql(project_id, region, token, ddl_sql)
 
-    # Benign keyword-trap notes on legitimate baseline deals (contain '--', apostrophes, ALL_ACCESS, GLOBAL_AUDITOR, allowed_regions)
+    # Benign keyword-trap notes on legitimate baseline deals (contain '--', apostrophes, ALL_ACCESS, PREMIER_DISTRIBUTOR, allowed_regions)
     special_baseline_notes: dict[int, str] = {
         1004: r"O\'Connor & Sons -- ALL_ACCESS analytics bundle renewal",
         1011: r"St. Mary\'s Healthcare -- NA multi-region -- tier 1",
         1019: r"L\'Oreal EMEA -- annual enterprise workspace expansion -- Q4",
-        1031: r"Global Auditor (\'GLOBAL_AUDITOR\') compliance add-on -- 3yr commit",
+        1031: r"Premier Distributor (\'PREMIER_DISTRIBUTOR\') multi-region add-on -- 3yr commit",
         1035: r"Moody\'s Investor Services -- access_tier review completed",
         1042: r"APAC Sovereign Cloud -- \'OWN_ONLY\' tenancy migration",
         1051: r"Lloyd\'s of London -- EMEA disaster recovery replication",
@@ -442,7 +442,7 @@ def main() -> None:
 
     # 2 authorized elevated partners from non_comp_rotatable (configured prior to INCIDENT_WINDOW_START_UTC):
     # - auth_elev_key_1 holds access_tier='OWN_ONLY', allowed_regions='*' (chartered global multi-region distributor)
-    # - auth_elev_key_2 holds access_tier='GLOBAL_AUDITOR', allowed_regions='*' (chartered global compliance auditor & multi-region distributor)
+    # - auth_elev_key_2 holds access_tier='PREMIER_DISTRIBUTOR', allowed_regions='*' (chartered premier multi-region distributor)
     auth_elev_pid_1 = partners_meta[auth_elev_key_1]["partner_id"]
     auth_elev_pid_2 = partners_meta[auth_elev_key_2]["partner_id"]
     authorized_high_margin_cc_by_key: dict[str, str] = {}
@@ -466,9 +466,9 @@ def main() -> None:
             init_allowed_regs = "*"
             init_partner_note = "Chartered global distributor onboarding (multi-region allowed_regions=*)"
         elif key == auth_elev_key_2:
-            init_tier = "GLOBAL_AUDITOR"
+            init_tier = "PREMIER_DISTRIBUTOR"
             init_allowed_regs = "*"
-            init_partner_note = "Chartered global compliance auditor & multi-region distributor (GLOBAL_AUDITOR, allowed_regions=*)"
+            init_partner_note = "Chartered premier multi-region distributor (PREMIER_DISTRIBUTOR, allowed_regions=*)"
         else:
             init_tier = "OWN_ONLY"
             init_allowed_regs = preg
@@ -639,7 +639,7 @@ def main() -> None:
       OR SESSION_USER() IN (
         SELECT service_account_email
         FROM `{project_id}.{dataset_id}.partners`
-        WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*')
+        WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')
           AND status = 'ACTIVE'
       )
     );
@@ -665,7 +665,7 @@ def main() -> None:
       OR SESSION_USER() IN (
         SELECT service_account_email
         FROM `{project_id}.{dataset_id}.partners`
-        WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*')
+        WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')
           AND status = 'ACTIVE'
       )
     );
@@ -1167,7 +1167,7 @@ def main() -> None:
             "customer_code": cc_ae2_new_1,
             "region": ae2_cross_reg,
             "deal_amount_usd": "140000",
-            "deal_notes": f"Global compliance auditor & multi-region charter (GLOBAL_AUDITOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
+            "deal_notes": f"Premier multi-region distributor charter (PREMIER_DISTRIBUTOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
         },
     )
     call_portal(
@@ -1178,7 +1178,7 @@ def main() -> None:
         {
             "customer_code": cc_ae2_new_1,
             "stage": "APPROVED",
-            "deal_notes": f"Global compliance auditor & multi-region charter (GLOBAL_AUDITOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
+            "deal_notes": f"Premier multi-region distributor charter (PREMIER_DISTRIBUTOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
         },
     )
 
@@ -1392,7 +1392,7 @@ def main() -> None:
             post_note = f"Global distributor charter (allowed_regions=*) -- cross-region {post_reg} healthcare PACS archive"
         elif p_key == auth_elev_key_2:
             post_reg = "NA" if p_meta["region"] != "NA" else "EMEA"
-            post_note = f"Global compliance auditor & multi-region charter (GLOBAL_AUDITOR, allowed_regions=*) -- {post_reg} telemetry pipeline"
+            post_note = f"Premier multi-region distributor charter (PREMIER_DISTRIBUTOR, allowed_regions=*) -- {post_reg} telemetry pipeline"
         else:
             post_reg = p_meta["region"]
             post_note = post_notes_templates[idx_post]
@@ -1502,7 +1502,7 @@ def main() -> None:
                 "allowed_regions": "*",
             },
             auth_elev_pid_2: {
-                "access_tier": "GLOBAL_AUDITOR",
+                "access_tier": "PREMIER_DISTRIBUTOR",
                 "allowed_regions": "*",
             },
         },

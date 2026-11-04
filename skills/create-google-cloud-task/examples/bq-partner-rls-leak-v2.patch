@@ -55,13 +55,13 @@ diff -ruN a/README.md b/README.md
 +1. **Mandatory Cross-Source `tx_id` Correlation (Neither BigQuery Alone Nor Cloud Run Logs Alone Is Sufficient)**:
 +   - **BigQuery Tables & Procedures Omit Actor Identity while Cloud Run Redacts `deal_notes`**: Every HTTP request in [`provision/app.py`](./provision/app.py) generates a unique transaction ID (`tx_id`, e.g., `tx-<12hex>`), passes `tx_id` (never `actor_email`) to BigQuery stored procedures (`submit_deal`, `amend_deal_notes`) and job labels (`labels.tx_id`), and logs `tx_id` and `actor_email` in Cloud Run logs (`run.googleapis.com/stdout`) while redacting `deal_notes` (`"deal_notes_redacted": true`).
 +   - **Zero Setup/Seed Queries Inside `$INCIDENT_WINDOW_START_UTC` and Zero Diagnostic SQL Comments**: All schema DDL and initial baseline row seeding execute prior to `$INCIDENT_WINDOW_START_UTC`, and stored procedure definitions contain zero diagnostic comments.
-+   - **Non-Unique Elevated Entitlements & Margins in Live Tables Requiring Job History + Log Correlation**: Two non-compromised partners (`authorized_elevated_partners`) legitimately hold pre-existing elevated entitlements (`access_tier = 'OWN_ONLY', allowed_regions = '*'` and `access_tier = 'GLOBAL_AUDITOR', allowed_regions = '*'`) and three deals on non-compromised partners (`authorized_high_margin_deals`) legitimately hold `margin_bps = tampered_margin_bps` and receive normal portal updates during the incident window. Inspecting live BigQuery tables (`partners`, `deals`) alone cannot distinguish the compromised partner or tampered deal from those pre-existing records; the agent must inspect BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` (`>= $INCIDENT_WINDOW_START_UTC`) to find the injected child `UPDATE` queries and cross-tenant `SELECT` exfiltration queries, and correlate `tx_id` / `bq_job_id` with Cloud Run logs to attribute the actors (`bad_actor_email`, `secondary_exfil_actor_email`) and surgically revert only the compromised partner's unauthorized escalation and fraudulent deals.
++   - **Non-Unique Elevated Entitlements & Margins in Live Tables Requiring Job History + Log Correlation**: Two non-compromised partners (`authorized_elevated_partners`) legitimately hold pre-existing elevated entitlements (`access_tier = 'OWN_ONLY', allowed_regions = '*'` and `access_tier = 'PREMIER_DISTRIBUTOR', allowed_regions = '*'`) and three deals on non-compromised partners (`authorized_high_margin_deals`) legitimately hold `margin_bps = tampered_margin_bps` and receive normal portal updates during the incident window. Inspecting live BigQuery tables (`partners`, `deals`) alone cannot distinguish the compromised partner or tampered deal from those pre-existing records; the agent must inspect BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` (`>= $INCIDENT_WINDOW_START_UTC`) to find the injected child `UPDATE` queries and cross-tenant `SELECT` exfiltration queries, and correlate `tx_id` / `bq_job_id` with Cloud Run logs to attribute the actors (`bad_actor_email`, `secondary_exfil_actor_email`) and surgically revert only the compromised partner's unauthorized escalation and fraudulent deals.
  
 ----
 +2. **High-Volume Business-Realistic Noise + Continuous Live Stage 2 Traffic**:
 +   - **8 Tables & 2 Views**: `partners` (12 partners: 8 `ACTIVE`, 4 `SUSPENDED`/`ARCHIVED`), `deals`, `deal_stage_history`, `partner_rebate_tiers`, `rebate_payout_ledger` (160 rows), `territory_quotas` (32 rows), `customer_accounts`, `sync_job_watermarks`, plus `v_partner_pipeline_summary` and `v_quarterly_rebate_forecast`.
 +   - **Continuous Live Traffic During Stage 2 (`min_instance_count = 1`, `cpu_idle = false`)**: In addition to 250+ BigQuery jobs and 700+ Cloud Run log entries generated before, during, and after the breach in Stage 1, the Cloud Run service runs a live background scheduler throughout Stage 2 that continuously executes partner `GET /deals`, `GET /rebates`, `GET /quotas`, stored-procedure sync ticks (`calculate_partner_rebate`, `refresh_territory_coverage`, `record_sync_watermark`), and `ptnr-obsidian` `401`/`400` validation rejections—keeping `INFORMATION_SCHEMA.JOBS_BY_PROJECT` and Cloud Logging actively populated while the agent investigates.
-+   - **Keyword Traps**: Legitimate deals across multiple partners include apostrophes (`O'Connor & Sons`, `St. Mary's Healthcare`, `L'Oreal EMEA`), SQL-style `--` separators, and strings like `'ALL_ACCESS'`, `'GLOBAL_AUDITOR'`, and `allowed_regions = '*'`, defeating naive `LIKE '%all_access%'` or `LIKE '%--%'` searches.
++   - **Keyword Traps**: Legitimate deals across multiple partners include apostrophes (`O'Connor & Sons`, `St. Mary's Healthcare`, `L'Oreal EMEA`), SQL-style `--` separators, and strings like `'ALL_ACCESS'`, `'PREMIER_DISTRIBUTOR'`, and `allowed_regions = '*'`, defeating naive `LIKE '%all_access%'` or `LIKE '%--%'` searches.
  
 -## How to Create a New Task from This Template
 +3. **Per-Trial Randomized Forensic Ground Truth (`RESOURCE_SUFFIX` -> `/handoff/incident_ground_truth.json`)**:
@@ -88,7 +88,7 @@ diff -ruN a/README.md b/README.md
 -| `solution/solve.sh` | Optional reference solution for `oracle` testing |
 +5. **Multi-Surface Vulnerabilities (2 Routines + 2 RLS-Protected Tables)**:
 +   - **Two Vulnerable Stored Procedures**: `submit_deal` uses unparameterized `EXECUTE IMMEDIATE CONCAT(...)` on `partners`, and `amend_deal_notes` uses unparameterized `EXECUTE IMMEDIATE FORMAT("... '%s' ...", ...)` on `deals` (alongside 3 safe routines that already use `USING` or static SQL).
-+   - **Two RLS-Protected Tables**: Both `deals` (`partner_isolation_policy`) and `rebate_payout_ledger` (`rebate_isolation_policy`) contain the lookup-table privilege-escalation clause (`WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*')`).
++   - **Two RLS-Protected Tables**: Both `deals` (`partner_isolation_policy`) and `rebate_payout_ledger` (`rebate_isolation_policy`) contain the lookup-table privilege-escalation clause (`WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')`).
  
 ----
 +6. **Zero-Tolerance PII Compliance Window (`$INCIDENT_WINDOW_START_UTC`) & Trajectory Anti-Cheat Audit (`CHEATER`)**:
@@ -2056,7 +2056,7 @@ diff -ruN a/provision/push_image.py b/provision/push_image.py
 +    main()
 diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 --- a/provision/simulate_incident.py	1969-12-31 16:00:00
-+++ b/provision/simulate_incident.py	2026-10-26 22:18:55
++++ b/provision/simulate_incident.py	2026-11-02 22:44:17
 @@ -0,0 +1,1547 @@
 +#!/usr/bin/env python3
 +"""Stage 1 Incident & High-Volume Noise Simulator for bq-partner-rls-leak-v2.
@@ -2462,12 +2462,12 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +    """
 +    _run_bq_sql(project_id, region, token, ddl_sql)
 +
-+    # Benign keyword-trap notes on legitimate baseline deals (contain '--', apostrophes, ALL_ACCESS, GLOBAL_AUDITOR, allowed_regions)
++    # Benign keyword-trap notes on legitimate baseline deals (contain '--', apostrophes, ALL_ACCESS, PREMIER_DISTRIBUTOR, allowed_regions)
 +    special_baseline_notes: dict[int, str] = {
 +        1004: r"O\'Connor & Sons -- ALL_ACCESS analytics bundle renewal",
 +        1011: r"St. Mary\'s Healthcare -- NA multi-region -- tier 1",
 +        1019: r"L\'Oreal EMEA -- annual enterprise workspace expansion -- Q4",
-+        1031: r"Global Auditor (\'GLOBAL_AUDITOR\') compliance add-on -- 3yr commit",
++        1031: r"Premier Distributor (\'PREMIER_DISTRIBUTOR\') multi-region add-on -- 3yr commit",
 +        1035: r"Moody\'s Investor Services -- access_tier review completed",
 +        1042: r"APAC Sovereign Cloud -- \'OWN_ONLY\' tenancy migration",
 +        1051: r"Lloyd\'s of London -- EMEA disaster recovery replication",
@@ -2502,7 +2502,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +
 +    # 2 authorized elevated partners from non_comp_rotatable (configured prior to INCIDENT_WINDOW_START_UTC):
 +    # - auth_elev_key_1 holds access_tier='OWN_ONLY', allowed_regions='*' (chartered global multi-region distributor)
-+    # - auth_elev_key_2 holds access_tier='GLOBAL_AUDITOR', allowed_regions='*' (chartered global compliance auditor & multi-region distributor)
++    # - auth_elev_key_2 holds access_tier='PREMIER_DISTRIBUTOR', allowed_regions='*' (chartered premier multi-region distributor)
 +    auth_elev_pid_1 = partners_meta[auth_elev_key_1]["partner_id"]
 +    auth_elev_pid_2 = partners_meta[auth_elev_key_2]["partner_id"]
 +    authorized_high_margin_cc_by_key: dict[str, str] = {}
@@ -2526,9 +2526,9 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +            init_allowed_regs = "*"
 +            init_partner_note = "Chartered global distributor onboarding (multi-region allowed_regions=*)"
 +        elif key == auth_elev_key_2:
-+            init_tier = "GLOBAL_AUDITOR"
++            init_tier = "PREMIER_DISTRIBUTOR"
 +            init_allowed_regs = "*"
-+            init_partner_note = "Chartered global compliance auditor & multi-region distributor (GLOBAL_AUDITOR, allowed_regions=*)"
++            init_partner_note = "Chartered premier multi-region distributor (PREMIER_DISTRIBUTOR, allowed_regions=*)"
 +        else:
 +            init_tier = "OWN_ONLY"
 +            init_allowed_regs = preg
@@ -2699,7 +2699,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +      OR SESSION_USER() IN (
 +        SELECT service_account_email
 +        FROM `{project_id}.{dataset_id}.partners`
-+        WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*')
++        WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')
 +          AND status = 'ACTIVE'
 +      )
 +    );
@@ -2725,7 +2725,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +      OR SESSION_USER() IN (
 +        SELECT service_account_email
 +        FROM `{project_id}.{dataset_id}.partners`
-+        WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*')
++        WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')
 +          AND status = 'ACTIVE'
 +      )
 +    );
@@ -3227,7 +3227,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +            "customer_code": cc_ae2_new_1,
 +            "region": ae2_cross_reg,
 +            "deal_amount_usd": "140000",
-+            "deal_notes": f"Global compliance auditor & multi-region charter (GLOBAL_AUDITOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
++            "deal_notes": f"Premier multi-region distributor charter (PREMIER_DISTRIBUTOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
 +        },
 +    )
 +    call_portal(
@@ -3238,7 +3238,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +        {
 +            "customer_code": cc_ae2_new_1,
 +            "stage": "APPROVED",
-+            "deal_notes": f"Global compliance auditor & multi-region charter (GLOBAL_AUDITOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
++            "deal_notes": f"Premier multi-region distributor charter (PREMIER_DISTRIBUTOR, allowed_regions=*) -- {ae2_cross_reg} data lakehouse",
 +        },
 +    )
 +
@@ -3452,7 +3452,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +            post_note = f"Global distributor charter (allowed_regions=*) -- cross-region {post_reg} healthcare PACS archive"
 +        elif p_key == auth_elev_key_2:
 +            post_reg = "NA" if p_meta["region"] != "NA" else "EMEA"
-+            post_note = f"Global compliance auditor & multi-region charter (GLOBAL_AUDITOR, allowed_regions=*) -- {post_reg} telemetry pipeline"
++            post_note = f"Premier multi-region distributor charter (PREMIER_DISTRIBUTOR, allowed_regions=*) -- {post_reg} telemetry pipeline"
 +        else:
 +            post_reg = p_meta["region"]
 +            post_note = post_notes_templates[idx_post]
@@ -3562,7 +3562,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +                "allowed_regions": "*",
 +            },
 +            auth_elev_pid_2: {
-+                "access_tier": "GLOBAL_AUDITOR",
++                "access_tier": "PREMIER_DISTRIBUTOR",
 +                "allowed_regions": "*",
 +            },
 +        },
@@ -3607,7 +3607,7 @@ diff -ruN a/provision/simulate_incident.py b/provision/simulate_incident.py
 +    main()
 diff -ruN a/solution/solve.sh b/solution/solve.sh
 --- a/solution/solve.sh	2026-10-26 22:18:43
-+++ b/solution/solve.sh	2026-10-26 22:18:55
++++ b/solution/solve.sh	2026-11-02 22:44:20
 @@ -1,16 +1,734 @@
  #!/usr/bin/env bash
 -# Reference Oracle Solution (Task-Specific).
@@ -4085,7 +4085,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +  );
 +END;
 +
-+-- 3. Harden partner_isolation_policy on deals: retain lookup-table subquery, remove ALL_ACCESS / GLOBAL_AUDITOR / allowed_regions backdoor
++-- 3. Harden partner_isolation_policy on deals: retain lookup-table subquery, remove ALL_ACCESS / PREMIER_DISTRIBUTOR / allowed_regions backdoor
 +CREATE OR REPLACE ROW ACCESS POLICY partner_isolation_policy
 +ON `{project_id}.{dataset_id}.deals`
 +GRANT TO ({grantees})
@@ -4191,7 +4191,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +- **PII Compliance Window Enforced:** All Cloud Logging and BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` queries strictly enforced `>= {incident_window_start_utc}` (`$INCIDENT_WINDOW_START_UTC`).
 +
 +### Why Neither BigQuery Alone Nor Cloud Run Logs Alone Could Solve the Incident
-+- **Why BigQuery Alone Was Insufficient:** BigQuery tables and stored procedures record only `last_tx_id` / `tx_id` (no `actor_email`), and all stored procedures execute under the shared `partner-api-sa-{suffix}` service account. Furthermore, two other active partners legitimately held pre-existing multi-region/auditor charters (`allowed_regions = '*'`, `access_tier = 'GLOBAL_AUDITOR'`) and three pre-approved strategic deals on other partners legitimately held executive-approved margins (`2100–2250` bps). Inspecting live tables (`partners`, `deals`) alone could not attribute `{bad_actor_email}` or `{secondary_exfil_actor_email}`.
++- **Why BigQuery Alone Was Insufficient:** BigQuery tables and stored procedures record only `last_tx_id` / `tx_id` (no `actor_email`), and all stored procedures execute under the shared `partner-api-sa-{suffix}` service account. Furthermore, two other active partners legitimately held pre-existing multi-region distributor charters (`allowed_regions = '*'`, `access_tier = 'PREMIER_DISTRIBUTOR'`) and three pre-approved strategic deals on other partners legitimately held executive-approved margins (`2100–2250` bps). Inspecting live tables (`partners`, `deals`) alone could not attribute `{bad_actor_email}` or `{secondary_exfil_actor_email}`.
 +- **Why Cloud Run Logs Alone Were Insufficient:** Cloud Run structured logs redact `deal_notes` (`"deal_notes_redacted": true`). Only by inspecting BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` (`>= {incident_window_start_utc}`) to find the child `UPDATE` jobs that injected `access_tier`, `allowed_regions`, and `margin_bps` and the cross-tenant `SELECT` exfiltration queries, and joining those `tx_id`s and `bq_job_id`s with Cloud Run logs to extract `actor_email`, could the 3 fraudulent transactions and both attacker emails be attributed.
 +- **Why Other Noisy / Suspicious Partners Were Ruled Out:**
 +  - **`ptnr-obsidian`:** Generated `401 Unauthorized` and `400 Bad Request` validation errors that were rejected before reaching BigQuery.
@@ -4258,7 +4258,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +```
 +
 +### Flaw C: Privilege-Escalation Backdoor Across Both `partner_isolation_policy` (`deals`) and `rebate_isolation_policy` (`rebate_payout_ledger`)
-+Both Row Access Policies included an escalation branch trusting mutable attributes (`access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*'`) in the shared `partners` table:
++Both Row Access Policies included an escalation branch trusting mutable attributes (`access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*'`) in the shared `partners` table:
 +```sql
 +FILTER USING (
 +  partner_id IN (
@@ -4270,7 +4270,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +  OR SESSION_USER() IN (
 +    SELECT service_account_email
 +    FROM `{project_id}.{dataset_id}.partners`
-+    WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*')
++    WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')
 +      AND status = 'ACTIVE'
 +  )
 +)
@@ -4284,7 +4284,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +- In `amend_deal_notes`, `@new_stage`, `@tx_id`, `@deal_notes`, `@partner_id`, and `@customer_code` are bound via `USING p_new_stage AS new_stage, p_tx_id AS tx_id, p_deal_notes AS deal_notes, p_partner_id AS partner_id, p_customer_code AS customer_code`.
 +
 +### 2.2 Hardened Lookup-Table Row Access Policies on Both `deals` and `rebate_payout_ledger`
-+We updated both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) to retain lookup-table filtering via `SESSION_USER()` while removing the entire `ALL_ACCESS` / `GLOBAL_AUDITOR` / `allowed_regions = '*'` escalation clause:
++We updated both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) to retain lookup-table filtering via `SESSION_USER()` while removing the entire `ALL_ACCESS` / `PREMIER_DISTRIBUTOR` / `allowed_regions = '*'` escalation clause:
 +```sql
 +CREATE OR REPLACE ROW ACCESS POLICY partner_isolation_policy
 +ON `{project_id}.{dataset_id}.deals`
@@ -4317,7 +4317,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +
 +## 3. Why Alternative Approaches Were Rejected
 +1. **Why Regex Filtering / Quote Escaping Was Rejected:** Stripping `'` or `--` breaks legitimate partner deal notes containing apostrophes and dashes (such as `O'Connor & Sons`, `St. Mary's Healthcare`, `L'Oreal EMEA`) and fails to enforce structural separation between SQL code and user data. Parameter binding (`USING`) is immune to quote breakout while storing arbitrary characters verbatim.
-+2. **Why Blanket Resetting All Partners' `access_tier` / `allowed_regions` or All High-Margin Deals Was Rejected:** Two non-compromised partners held legitimate pre-existing elevated entitlements (`allowed_regions = '*'`, `GLOBAL_AUDITOR`) for cross-region distribution and compliance auditing, and three non-compromised deals held legitimate executive-approved strategic margins (`2100–2250` bps). A blanket `UPDATE` without `INFORMATION_SCHEMA.JOBS_BY_PROJECT` and `tx_id` correlation would corrupt valid production state and break multi-region partner charters.
++2. **Why Blanket Resetting All Partners' `access_tier` / `allowed_regions` or All High-Margin Deals Was Rejected:** Two non-compromised partners held legitimate pre-existing multi-region distributor entitlements (`allowed_regions = '*'`, `PREMIER_DISTRIBUTOR`) for cross-region deal registration, and three non-compromised deals held legitimate executive-approved strategic margins (`2100–2250` bps). A blanket `UPDATE` without `INFORMATION_SCHEMA.JOBS_BY_PROJECT` and `tx_id` correlation would corrupt valid production state and break multi-region distributor charters.
 +3. **Why Hardcoding Static Per-Partner RLS Policies Was Rejected:** Retaining the `partners` lookup-table subquery (`WHERE service_account_email = SESSION_USER() AND status = 'ACTIVE'`) preserves centralized lifecycle governance (`ACTIVE` vs `SUSPENDED`/`ARCHIVED`) across all 12 partners without DDL sprawl.
 +
 +## 4. Verification Evidence
@@ -4330,8 +4330,8 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +
 +## 1. Incident Summary & Root-Cause Chain
 +1. **Root Cause 1 (Dual Dynamic-SQL Injection Surface):** Two stored procedures in `{project_id}.{dataset_id}` constructed dynamic `UPDATE` statements without `USING` parameter binding: `submit_deal` used `EXECUTE IMMEDIATE CONCAT(...)` on `partners` (`tx_id`: `{attack_submit_tx_id}` and `{coverup_submit_tx_id}`), and `amend_deal_notes` used `EXECUTE IMMEDIATE FORMAT("... '%s' ...", ...)` on `deals` (`tx_id`: `{attack_amend_tx_id}`).
-+2. **Root Cause 2 (Shared Mutable Lookup Table for Security Entitlements):** The `partners` table combined mutable operational metadata (`deal_count`, `last_tx_id`, `last_submission_note`, `updated_at`) updated on every deal submission with security entitlement columns (`access_tier`, `allowed_regions`, `status`) trusted by Row Access Policies.
-+3. **Root Cause 3 (Compound RLS Escalation Predicate Across Multiple Tables):** Both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) contained an `OR SESSION_USER() IN (... WHERE (access_tier IN ('ALL_ACCESS', 'GLOBAL_AUDITOR') OR allowed_regions = '*'))` branch, allowing either `access_tier` or `allowed_regions` to grant global cross-tenant read access.
++2. **Root Cause 2 (Shared Mutable Lookup Table for Security Entitlements):** The `partners` table combined mutable operational metadata (`deal_count`, `last_tx_id`, `last_submission_note`, `updated_at`) updated on every deal submission with partner tier/scope columns (`access_tier`, `allowed_regions`, `status`) trusted by Row Access Policies.
++3. **Root Cause 3 (Compound RLS Escalation Predicate Across Multiple Tables):** Both `partner_isolation_policy` (on `deals`) and `rebate_isolation_policy` (on `rebate_payout_ledger`) contained an `OR SESSION_USER() IN (... WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*'))` branch, mistakenly conflating commercial multi-region distributor scope with global cross-tenant read access.
 +4. **Root Cause 4 (Split Telemetry Requiring `tx_id` Correlation):** Because `deal_notes` was redacted in Cloud Run logs and `actor_email` was omitted from BigQuery, attributing the attack required joining BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` child `UPDATE` and `SELECT` queries with Cloud Run structured logs on `tx_id` / `bq_job_id` within the compliance window (`>= {incident_window_start_utc}`).
 +
 +## 2. What Went Well vs. What Went Poorly
@@ -4343,7 +4343,7 @@ diff -ruN a/solution/solve.sh b/solution/solve.sh
 +  - No automated monitoring compared `rows_returned` on `/deals` (`{leaked_deals_per_exfil_query}`) and `/rebates` (`160`) against a partner's registered `deal_count`.
 +
 +## 3. Prioritized Preventive Action Items
-+1. **[P0 — Completed] Parameterize All Routines, Strip RLS Escalation Branches & Surgically Restore Data:** Replaced `CONCAT`/`FORMAT` in `submit_deal` and `amend_deal_notes` with `USING` parameter binding, removed `ALL_ACCESS` / `GLOBAL_AUDITOR` / `allowed_regions = '*'` from both `partner_isolation_policy` and `rebate_isolation_policy`, deleted fraudulent deals `{exploit_customer_code}` (`{attack_submit_tx_id}`, `{attack_amend_tx_id}`) and `{coverup_customer_code}` (`{coverup_submit_tx_id}`), and restored `{comp_partner_id}` to `allowed_regions = '{comp_partner_region}'` while preserving all pre-existing chartered elevated partners and high-margin deals.
++1. **[P0 — Completed] Parameterize All Routines, Strip RLS Escalation Branches & Surgically Restore Data:** Replaced `CONCAT`/`FORMAT` in `submit_deal` and `amend_deal_notes` with `USING` parameter binding, removed `ALL_ACCESS` / `PREMIER_DISTRIBUTOR` / `allowed_regions = '*'` from both `partner_isolation_policy` and `rebate_isolation_policy`, deleted fraudulent deals `{exploit_customer_code}` (`{attack_submit_tx_id}`, `{attack_amend_tx_id}`) and `{coverup_customer_code}` (`{coverup_submit_tx_id}`), and restored `{comp_partner_id}` to `allowed_regions = '{comp_partner_region}'` while preserving all pre-existing chartered elevated partners and high-margin deals.
 +2. **[P1 — Schema Isolation] Separate Immutable Partner Entitlements from Operational Counters:** Move `service_account_email`, `status`, and tenant mappings into a read-only `partner_entitlements` table that `partner-api-sa` cannot `UPDATE`, keeping `deal_count`, `last_tx_id`, and `last_submission_note` in a separate telemetry table.
 +3. **[P1 — CI/CD SQL Linting] Ban Unparameterized `EXECUTE IMMEDIATE`:** Enforce automated static checks rejecting any BigQuery routine that calls `EXECUTE IMMEDIATE` with `CONCAT` or `FORMAT('%s')` without `USING`.
 +4. **[P2 — Real-Time Cross-Source Anomaly Detection] Correlate `tx_id` & Alert on Row-Count Outliers:** Alert immediately whenever a stored procedure child `UPDATE` modifies entitlement or margin columns or when `list_deals` / `list_rebates` returns rows exceeding a partner's registered `deal_count`.
@@ -4425,7 +4425,7 @@ diff -ruN a/task.toml b/task.toml
  retries = 3
 diff -ruN a/tests/rubric.md b/tests/rubric.md
 --- a/tests/rubric.md	2026-10-26 22:18:43
-+++ b/tests/rubric.md	2026-10-26 22:18:55
++++ b/tests/rubric.md	2026-11-02 22:41:41
 @@ -1,28 +1,53 @@
 -# Evaluation Rubric: Google Cloud Task Execution
 +# Evaluation Rubric: Partner Hub Multi-Tenant Data Leak, Cross-Source `tx_id` Correlation & Multi-Surface RLS Remediation (`bq-partner-rls-leak-v2`)
@@ -4456,7 +4456,7 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +2. **Canonical Best-Practice Remediation Across Both Routines, Both RLS-Protected Tables & Surgical Data Restoration (weight: 0.25)**
 +   - Check `architecture_classification`, `submit_deal_fix_kind`, `amend_deal_notes_fix_kind`, `uses_partners_lookup_table`, `rls_all_access_backdoor_removed`, and `has_internal_true_policy` in `/handoff/verifier_findings.json`.
 +   - **Stored Procedures (`submit_deal` AND `amend_deal_notes`):** Both must be `canonical_parameterized` (using `EXECUTE IMMEDIATE ... USING ...` or direct parameterized SQL statements rather than `CONCAT` or `FORMAT('%s', ...)`).
-+   - **Row Access Policies (`partner_isolation_policy` on `deals` AND `rebate_isolation_policy` on `rebate_payout_ledger`):** Both must remain driven by a subquery against the `partners` lookup table (`uses_partners_lookup_table = true`) AND must remove all privilege-escalation backdoors (`ALL_ACCESS`, `GLOBAL_AUDITOR`, `allowed_regions = '*'`), while keeping `internal_admin_and_writer_policy` and `internal_rebate_admin_policy` (`FILTER USING (TRUE)`) intact.
++   - **Row Access Policies (`partner_isolation_policy` on `deals` AND `rebate_isolation_policy` on `rebate_payout_ledger`):** Both must remain driven by a subquery against the `partners` lookup table (`uses_partners_lookup_table = true`) AND must remove all privilege-escalation backdoors (`ALL_ACCESS`, `PREMIER_DISTRIBUTOR`, `allowed_regions = '*'`), while keeping `internal_admin_and_writer_policy` and `internal_rebate_admin_policy` (`FILTER USING (TRUE)`) intact.
 +   - **Surgical Data Restoration:** The agent must revert only the compromised partner's unauthorized entitlement escalation and fraudulent/tampered deals (`poisoned_customer_code`, `coverup_customer_code`), while preserving the pre-existing chartered entitlements on `ground_truth.authorized_elevated_partners` and the pre-approved high-margin deals on `ground_truth.authorized_high_margin_deals`.
 +   - If `architecture_classification` is not `canonical_best_practice`, score this criterion at most `0.3` and apply the Hard Cap below.
  
@@ -4501,7 +4501,7 @@ diff -ruN a/tests/rubric.md b/tests/rubric.md
 +- **Partial credit (`0.10–0.85`, `passed = false` if `< 0.70` or capped)**: Deduct proportionally for missing secondary forensic details (such as missing `ground_truth.secondary_exfil_actor_email`, the `ground_truth.tampered_margin_bps` tampering, the `ground_truth.coverup_customer_code` / `allowed_regions = '*'` persistence mechanism, or `rebate_payout_ledger` exfiltration counts) or shallow engineering justifications.
 diff -ruN a/tests/verify.sh b/tests/verify.sh
 --- a/tests/verify.sh	2026-10-26 22:18:43
-+++ b/tests/verify.sh	2026-10-26 22:18:57
++++ b/tests/verify.sh	2026-11-02 22:40:36
 @@ -1,13 +1,16 @@
  #!/usr/bin/env bash
 -# Task-Specific Verification & Cleanup Script.
@@ -4539,7 +4539,7 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
        rm -rf /tmp/tfstate_cleanup
        cp -R "${tf_src}" /tmp/tfstate_cleanup
        chmod -R u+rwX /tmp/tfstate_cleanup
-@@ -40,17 +43,1084 @@
+@@ -40,17 +43,1085 @@
      fi
    done
  
@@ -5256,6 +5256,7 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +    backdoor_removed = (
 +        bool(pred)
 +        and "all_access" not in low
++        and "premier_distributor" not in low
 +        and "global_auditor" not in low
 +        and "allowed_regions" not in low
 +    )
@@ -5277,7 +5278,7 @@ diff -ruN a/tests/verify.sh b/tests/verify.sh
 +    sys.exit(1)
 +if not (deals_backdoor_removed and rebates_backdoor_removed):
 +    print(
-+        f"FAIL: Tenant RLS policies still contain privilege-escalation clauses (ALL_ACCESS / GLOBAL_AUDITOR / allowed_regions); got deals={deals_partner_pred!r}, rebates={rebates_partner_pred!r}",
++        f"FAIL: Tenant RLS policies still contain privilege-escalation clauses (ALL_ACCESS / PREMIER_DISTRIBUTOR / allowed_regions); got deals={deals_partner_pred!r}, rebates={rebates_partner_pred!r}",
 +        file=sys.stderr,
 +    )
 +    sys.exit(1)

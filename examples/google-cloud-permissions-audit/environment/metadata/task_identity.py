@@ -23,19 +23,32 @@ Stdlib + the Cloud SDK's bundled google-auth (PYTHONPATH=/usr/lib/google-cloud-s
 
 from __future__ import annotations
 
+import argparse
 import datetime
 import json
+import os
+import re
 import socket
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
+
+for _extra_path in (
+    "/usr/lib/google-cloud-sdk/lib/third_party",
+    "/usr/local/lib/google-cloud-task",
+):
+    if _extra_path not in sys.path and os.path.isdir(_extra_path):
+        sys.path.insert(0, _extra_path)
 
 import google.auth
 import google.auth.credentials
+from google.auth import exceptions as google_auth_exceptions
 from google.auth import impersonated_credentials
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
@@ -58,12 +71,22 @@ RUNNER_REQUIRED_PERMISSIONS = (
     "resourcemanager.projects.setIamPolicy",
     "serviceusage.services.enable",
     "storage.buckets.create",
+    "aiplatform.endpoints.predict",
 )
 TOKEN_CREATOR_ROLE = "roles/iam.serviceAccountTokenCreator"
 # Default audience for identity tokens requested without one (gcloud's OAuth client ID,
 # the audience `gcloud auth print-identity-token` tokens carry for user credentials).
 DEFAULT_ID_TOKEN_AUDIENCE = "32555940559.apps.googleusercontent.com"
 PROPAGATION_TIMEOUT_SECONDS = 300
+IMPERSONATED_REUSE_MIN_TTL_SECONDS = 3000.0
+IMPERSONATED_REFRESH_RETRY_BUDGET_SECONDS = 60.0
+IMPERSONATED_FALLBACK_MIN_TTL_SECONDS = 300.0
+DEFAULT_GEMINI_PROBE_MODEL = "gemini-2.5-flash"
+GEMINI_READINESS_TIMEOUT_SECONDS = 180.0
+GEMINI_READINESS_POLL_SECONDS = 5.0
+METADATA_SIDE_TOKEN_URL = (
+    "http://metadata/computeMetadata/v1/instance/service-accounts/default/token"
+)
 
 
 def _log(message: str) -> None:
@@ -136,7 +159,7 @@ class _HostRelayCredentials(google.auth.credentials.Credentials):
                             expires_in = int(payload.get("expires_in", 3599))
                             self.token = token
                             self.expiry = datetime.datetime.now(
-                                datetime.timezone.utc
+                                datetime.timezone.utc  # noqa: UP017
                             ).replace(tzinfo=None) + datetime.timedelta(
                                 seconds=expires_in
                             )
@@ -148,7 +171,7 @@ class _HostRelayCredentials(google.auth.credentials.Credentials):
             except Exception as exc:  # noqa: BLE001
                 last_err = str(exc)
 
-        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)  # noqa: UP017
         if (
             self.token
             and self.expiry is not None
@@ -171,9 +194,9 @@ def load_host_credentials(
             init_exp = None
             if init_tok:
                 exp_in = int(info.get("expires_in", 3500))
-                init_exp = datetime.datetime.now(datetime.timezone.utc).replace(
-                    tzinfo=None
-                ) + datetime.timedelta(seconds=exp_in)
+                init_exp = datetime.datetime.now(
+                    datetime.timezone.utc  # noqa: UP017
+                ).replace(tzinfo=None) + datetime.timedelta(seconds=exp_in)
             creds = _HostRelayCredentials(
                 port=int(info.get("port", 0)),
                 secret=str(info.get("secret", "")),
@@ -455,13 +478,151 @@ def wait_for_project_permissions(
         time.sleep(5)
 
 
+_TRANSIENT_IAM_CODE_RE = re.compile(
+    r"['\"]code['\"]\s*:\s*(403|404|429|500|502|503|504)\b"
+)
+_PERMANENT_IAM_CODE_RE = re.compile(r"['\"]code['\"]\s*:\s*(400|401)\b")
+_TRANSIENT_IAM_TOKENS = (
+    "not_found",
+    "requested entity was not found",
+    "permission_denied",
+    "resource_exhausted",
+    "unavailable",
+    "internal",
+    "deadline_exceeded",
+)
+_PERMANENT_IAM_TOKENS = (
+    "invalid_argument",
+    "invalid_grant",
+    "unauthenticated",
+)
+
+
+def _is_retryable_impersonation_error(exc: BaseException) -> bool:
+    """Return True if `exc` looks like transient IAM replica lag or transport instability."""
+    if isinstance(
+        exc,
+        (
+            google_auth_exceptions.TransportError,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+        ),
+    ):
+        return True
+    if not isinstance(exc, google_auth_exceptions.RefreshError):
+        return False
+    raw = " ".join(str(a) for a in exc.args).lower()
+    if _PERMANENT_IAM_CODE_RE.search(raw) or any(
+        tok in raw for tok in _PERMANENT_IAM_TOKENS
+    ):
+        return False
+    return bool(
+        _TRANSIENT_IAM_CODE_RE.search(raw)
+        or any(tok in raw for tok in _TRANSIENT_IAM_TOKENS)
+    )
+
+
+def _retry_transient_impersonation_call(
+    fn: Callable[[], None],
+    label: str,
+    budget_seconds: float = IMPERSONATED_REFRESH_RETRY_BUDGET_SECONDS,
+) -> None:
+    deadline = time.monotonic() + budget_seconds
+    attempt = 0
+    while True:
+        try:
+            fn()
+            return
+        except Exception as exc:
+            if not _is_retryable_impersonation_error(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            delay = min(remaining, min(10.0, float(2**attempt)))
+            attempt += 1
+            _log(
+                f"transient IAM refresh error for {label} ({type(exc).__name__}); "
+                f"retrying in {delay:.1f}s..."
+            )
+            time.sleep(delay)
+
+
+class _ResilientImpersonatedCredentials(impersonated_credentials.Credentials):
+    """Impersonated credentials resilient to cold-project IAM replica lag.
+
+    `google.auth.downscoped.Credentials.refresh()` unconditionally refreshes its
+    `source_credentials` on every STS exchange. On a brand-new `harbor-task-runner`
+    service account, back-to-back `generateAccessToken` calls can hit an IAM replica
+    that has not yet observed the new account (`404 Requested entity was not found`).
+    Reusing recently minted tokens and retrying transient replica errors prevents
+    cold-project sidecar crashes while staying a true `impersonated_credentials.Credentials`
+    subclass for `IDTokenCredentials`.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        reuse_min_ttl_seconds: float = IMPERSONATED_REUSE_MIN_TTL_SECONDS,
+        retry_budget_seconds: float = IMPERSONATED_REFRESH_RETRY_BUDGET_SECONDS,
+        fallback_min_ttl_seconds: float = IMPERSONATED_FALLBACK_MIN_TTL_SECONDS,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._refresh_lock = threading.Lock()
+        self._reuse_min_ttl_seconds = reuse_min_ttl_seconds
+        self._retry_budget_seconds = retry_budget_seconds
+        self._fallback_min_ttl_seconds = fallback_min_ttl_seconds
+
+    def _refresh_once(self, request: Any) -> None:
+        super().refresh(request)
+
+    def refresh(self, request: Any) -> None:
+        with self._refresh_lock:
+            now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)  # noqa: UP017
+            if (
+                self.token
+                and self.expiry is not None
+                and (self.expiry - now).total_seconds() >= self._reuse_min_ttl_seconds
+            ):
+                return
+
+            prev_token = self.token
+            prev_expiry = self.expiry
+            try:
+                _retry_transient_impersonation_call(
+                    lambda: self._refresh_once(request),
+                    label=getattr(self, "_target_principal", "runner"),
+                    budget_seconds=self._retry_budget_seconds,
+                )
+            except Exception as exc:
+                now_after = datetime.datetime.now(
+                    datetime.timezone.utc  # noqa: UP017
+                ).replace(tzinfo=None)
+                if (
+                    _is_retryable_impersonation_error(exc)
+                    and prev_token
+                    and prev_expiry is not None
+                    and (prev_expiry - now_after).total_seconds()
+                    >= self._fallback_min_ttl_seconds
+                ):
+                    self.token = prev_token
+                    self.expiry = prev_expiry
+                    _log(
+                        "WARNING: transient IAM refresh outage; continuing with still-valid runner token."
+                    )
+                    return
+                raise
+
+
 def impersonate(
     host_creds: google.auth.credentials.Credentials, email: str, wait: bool = True
 ) -> impersonated_credentials.Credentials:
     """Credentials for `email`, minted from the host ADC. Waits for IAM propagation if asked."""
     from google.auth.transport.requests import Request
 
-    creds = impersonated_credentials.Credentials(
+    creds = _ResilientImpersonatedCredentials(
         source_credentials=host_creds,
         target_principal=email,
         target_scopes=[CLOUD_PLATFORM_SCOPE],
@@ -470,7 +631,7 @@ def impersonate(
     deadline = time.monotonic() + (PROPAGATION_TIMEOUT_SECONDS if wait else 0)
     while True:
         try:
-            creds.refresh(Request())
+            creds._refresh_once(Request())
             return creds
         except Exception as exc:  # google.auth.exceptions.RefreshError on 403/404 while SA/grants propagate
             if time.monotonic() >= deadline:
@@ -488,7 +649,10 @@ def id_token(runner_creds: impersonated_credentials.Credentials, audience: str) 
         target_audience=audience or DEFAULT_ID_TOKEN_AUDIENCE,
         include_email=True,
     )
-    creds.refresh(Request())
+    _retry_transient_impersonation_call(
+        lambda: creds.refresh(Request()),
+        label="runner-id-token",
+    )
     return creds.token
 
 
@@ -514,3 +678,209 @@ def trial_credentials(
     if project_changed:
         wait_for_project_permissions(creds, project_id, email)
     return creds, info, email
+
+
+def gemini_platform_count_tokens_url(
+    project_id: str,
+    location: str = "global",
+    model: str = DEFAULT_GEMINI_PROBE_MODEL,
+) -> str:
+    """REST countTokens URL matching google-genai Gemini platform routing."""
+    loc = (location or "global").strip() or "global"
+    if loc == "global":
+        host = "aiplatform.googleapis.com"
+    elif loc in ("us", "eu"):
+        host = f"aiplatform.{loc}.rep.googleapis.com"
+    else:
+        host = f"{loc}-aiplatform.googleapis.com"
+    return (
+        f"https://{host}/v1beta1/projects/{project_id}/locations/{loc}"
+        f"/publishers/google/models/{model}:countTokens"
+    )
+
+
+def fetch_metadata_token(
+    metadata_token_url: str = METADATA_SIDE_TOKEN_URL,
+) -> str:
+    """Fetch an access token from a metadata endpoint without `X-Metadata-Stage-Cap`.
+
+    When called from Stage 1 `provision` against `http://metadata/...`, omitting
+    `X-Metadata-Stage-Cap` deliberately requests the downscoped `agent`-stage token
+    (`AGENT_AVAILABLE_ROLES` + `GEMINI_PLATFORM_INFERENCE_ROLE`), verifying the exact
+    credential boundary the agent will receive in Stage 2.
+    """
+    req = urllib.request.Request(
+        metadata_token_url,
+        headers={"Metadata-Flavor": "Google"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    token = payload.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise RuntimeError("metadata server returned no access_token")
+    return token
+
+
+def _probe_gemini_count_tokens(
+    url: str, token: str, project_id: str
+) -> tuple[int, str, str]:
+    """Single-shot countTokens probe returning `(http_status, rpc_status, detail)`.
+
+    Never includes `token` in any return value or exception.
+    """
+    body = json.dumps(
+        {"contents": [{"role": "user", "parts": [{"text": "ok"}]}]}
+    ).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("X-Goog-User-Project", project_id)
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+            return resp.status, "OK", ""
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        rpc_status = ""
+        msg = ""
+        try:
+            parsed = json.loads(raw)
+            err = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err, dict):
+                rpc_status = str(err.get("status") or "")
+                msg = str(err.get("message") or "")[:200]
+        except ValueError:
+            msg = raw[:200]
+        return exc.code, rpc_status, msg
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, "NETWORK_ERROR", str(exc)[:200]
+
+
+def wait_for_gemini_platform_readiness(
+    project_id: str,
+    location: str = "global",
+    model: str = DEFAULT_GEMINI_PROBE_MODEL,
+    token_getter: Callable[[], str] | None = None,
+    metadata_token_url: str = METADATA_SIDE_TOKEN_URL,
+    timeout_seconds: float = GEMINI_READINESS_TIMEOUT_SECONDS,
+    poll_seconds: float = GEMINI_READINESS_POLL_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Wait until Gemini platform (`aiplatform.googleapis.com`) data-plane IAM & API caches are live.
+
+    On cold Google Cloud projects where `harbor-task-runner` was just granted `roles/aiplatform.user`
+    or `aiplatform.googleapis.com` was just enabled, `aiplatform.googleapis.com`'s data-plane IAM
+    cache can lag 15-90s behind Cloud Resource Manager `testIamPermissions`. Probing `:countTokens`
+    verifies `aiplatform.endpoints.predict` end-to-end with zero generation cost.
+    """
+    loc = (location or "global").strip() or "global"
+    required_locations = ("global",) if loc == "global" else ("global", loc)
+    get_token = token_getter or (
+        lambda: fetch_metadata_token(metadata_token_url=metadata_token_url)
+    )
+
+    pending = list(required_locations)
+    deadline = time.monotonic() + timeout_seconds
+    last_diag = "no probe completed"
+
+    while pending:
+        try:
+            token = get_token()
+        except Exception as exc:  # noqa: BLE001
+            last_diag = f"metadata token fetch failed ({type(exc).__name__})"
+            token = ""
+
+        if token:
+            still_pending: list[str] = []
+            for target_loc in pending:
+                url = gemini_platform_count_tokens_url(
+                    project_id, location=target_loc, model=model
+                )
+                http_code, rpc_status, detail = _probe_gemini_count_tokens(
+                    url, token, project_id
+                )
+                # HTTP 200 proves both API activation and `aiplatform.endpoints.predict` are live.
+                # On non-global regions where the probe model is not hosted, `aiplatform.googleapis.com`
+                # returns 404 NOT_FOUND only *after* API activation and IAM authorization succeed
+                # (unpropagated IAM returns `403 PERMISSION_DENIED ... (or it may not exist)`).
+                if http_code == 200 or (
+                    target_loc != "global"
+                    and http_code == 404
+                    and rpc_status == "NOT_FOUND"
+                ):
+                    continue
+                last_diag = (
+                    f"location={target_loc} http={http_code} status={rpc_status or 'UNKNOWN'}"
+                    + (f" ({detail})" if detail else "")
+                )
+                still_pending.append(target_loc)
+            pending = still_pending
+            if not pending:
+                return
+
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Gemini platform inference readiness on {project_id} did not propagate within "
+                f"{timeout_seconds:.0f}s (last probe: {last_diag})"
+            )
+        _log(f"waiting for Gemini platform readiness on {project_id} ({last_diag})...")
+        sleep_fn(poll_seconds)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Harbor Google Cloud trial identity and readiness helper."
+    )
+    parser.add_argument(
+        "--wait-gemini-platform",
+        action="store_true",
+        help="Wait until Gemini platform (aiplatform.googleapis.com) countTokens succeeds.",
+    )
+    parser.add_argument("--project", default="", help="Google Cloud project ID.")
+    parser.add_argument(
+        "--location",
+        default="global",
+        help="Gemini platform location (default: global).",
+    )
+    parser.add_argument(
+        "--metadata-token-url",
+        default=METADATA_SIDE_TOKEN_URL,
+        help="Metadata token endpoint URL.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=GEMINI_READINESS_TIMEOUT_SECONDS,
+        help="Readiness timeout in seconds.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.wait_gemini_platform:
+        project_id = (
+            args.project
+            or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            or os.environ.get("GCLOUD_PROJECT")
+            or ""
+        ).strip()
+        if not project_id:
+            _log("ERROR: --project or GOOGLE_CLOUD_PROJECT is required.")
+            return 1
+        try:
+            wait_for_gemini_platform_readiness(
+                project_id=project_id,
+                location=args.location,
+                metadata_token_url=args.metadata_token_url,
+                timeout_seconds=args.timeout,
+            )
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            _log(f"ERROR: {exc}")
+            return 1
+
+    parser.print_help(sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

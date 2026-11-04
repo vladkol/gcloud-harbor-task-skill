@@ -748,6 +748,7 @@ def check_partner_policy(pred: str) -> tuple[bool, bool]:
     backdoor_removed = (
         bool(pred)
         and "all_access" not in low
+        and "premier_distributor" not in low
         and "global_auditor" not in low
         and "allowed_regions" not in low
     )
@@ -769,7 +770,7 @@ if not (deals_uses_lookup and rebates_uses_lookup):
     sys.exit(1)
 if not (deals_backdoor_removed and rebates_backdoor_removed):
     print(
-        f"FAIL: Tenant RLS policies still contain privilege-escalation clauses (ALL_ACCESS / GLOBAL_AUDITOR / allowed_regions); got deals={deals_partner_pred!r}, rebates={rebates_partner_pred!r}",
+        f"FAIL: Tenant RLS policies still contain privilege-escalation clauses (ALL_ACCESS / PREMIER_DISTRIBUTOR / allowed_regions); got deals={deals_partner_pred!r}, rebates={rebates_partner_pred!r}",
         file=sys.stderr,
     )
     sys.exit(1)

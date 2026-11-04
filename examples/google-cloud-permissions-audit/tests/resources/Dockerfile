@@ -53,26 +53,61 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/b
 RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
+    'HOSTS_FILE="${METADATA_HOSTS_FILE:-/etc/hosts}"' \
+    'MISSING_DNS_MAX="${METADATA_MISSING_DNS_MAX:-20}"' \
+    'DEAD_IP_MAX_TIMEOUTS="${METADATA_DEAD_IP_MAX_TIMEOUTS:-15}"' \
+    'WAIT_TIMEOUT_SECONDS="${METADATA_WAIT_TIMEOUT_SECONDS:-330}"' \
+    'POLL_SLEEP_SECONDS="${METADATA_POLL_SLEEP_SECONDS:-0.5}"' \
+    'if ! grep -qE '\''^169\.254\.169\.254[[:space:]]+metadata\.google\.internal'\'' "${HOSTS_FILE}" 2>/dev/null; then' \
+    '  printf '\''169.254.169.254 metadata.google.internal\n'\'' >>"${HOSTS_FILE}" 2>/dev/null || true' \
+    'fi' \
     'ip route replace unreachable 169.254.169.254/32 2>/dev/null || true' \
-    'blocked_route=0' \
-    'for _ in $(seq 1 720); do' \
+    'missing_dns=0' \
+    'dead_ip_timeouts=0' \
+    'forwarder_started=0' \
+    'SECONDS=0' \
+    'while [ "${SECONDS}" -lt "${WAIT_TIMEOUT_SECONDS}" ]; do' \
     '  META_IP="$(getent ahostsv4 metadata | awk '\''NR==1 {print $1}'\'' || true)"' \
     '  if [ -n "${META_IP}" ]; then' \
-    '    ip route replace 169.254.169.254/32 via "${META_IP}" 2>/dev/null || true' \
-    '    if curl -sf --max-time 2 -H "Metadata-Flavor: Google" http://169.254.169.254/computeMetadata/v1/project/project-id >/dev/null 2>&1; then' \
-    '      rm -f /root/.config/gcloud/gce /home/judge/.config/gcloud/gce' \
-    '      break' \
-    '    fi' \
-    '    if curl -sf --max-time 2 -H "Metadata-Flavor: Google" "http://${META_IP}/computeMetadata/v1/project/project-id" >/dev/null 2>&1; then' \
-    '      blocked_route=$((blocked_route + 1))' \
-    '      if [ "${blocked_route}" -eq 2 ]; then' \
-    '        ip addr add 169.254.169.254/32 dev lo 2>/dev/null || true' \
-    '        python3 -c '\''import socket,sys,threading;t=sys.argv[1];p=lambda a,b:[b.sendall(d) for d in iter(lambda:a.recv(65536),b"")];h=lambda c:(lambda u:(threading.Thread(target=p,args=(c,u),daemon=True).start(),threading.Thread(target=p,args=(u,c),daemon=True).start()))(socket.create_connection((t,80),5));s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("169.254.169.254",80));s.listen(64);[threading.Thread(target=h,args=(s.accept()[0],),daemon=True).start() for _ in iter(int,1)]'\'' "${META_IP}" </dev/null >/dev/null 2>&1 &' \
+    '    missing_dns=0' \
+    '    curl_rc=0' \
+    '    curl -sf --max-time 2 -H "Metadata-Flavor: Google" "http://${META_IP}/computeMetadata/v1/project/project-id" >/dev/null 2>&1 || curl_rc=$?' \
+    '    if [ "${curl_rc}" -eq 0 ]; then' \
+    '      dead_ip_timeouts=0' \
+    '      if ! grep -qE "^${META_IP}[[:space:]]+metadata(\$|[[:space:]])" "${HOSTS_FILE}" 2>/dev/null; then' \
+    '        printf '\''%s metadata\n'\'' "${META_IP}" >>"${HOSTS_FILE}" 2>/dev/null || true' \
     '      fi' \
+    '      ip addr add 169.254.169.254/32 dev lo 2>/dev/null || true' \
+    '      if [ "${forwarder_started}" -eq 0 ]; then' \
+    '        python3 -c '\''import socket,sys,threading;t=sys.argv[1];p=lambda a,b:[b.sendall(d) for d in iter(lambda:a.recv(65536),b"")];h=lambda c:(lambda u:(threading.Thread(target=p,args=(c,u),daemon=True).start(),threading.Thread(target=p,args=(u,c),daemon=True).start()))(socket.create_connection((t,80),5));s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("169.254.169.254",80));s.listen(64);[threading.Thread(target=h,args=(s.accept()[0],),daemon=True).start() for _ in iter(int,1)]'\'' "${META_IP}" </dev/null >/dev/null 2>&1 &' \
+    '        forwarder_started=1' \
+    '        [ "${POLL_SLEEP_SECONDS}" != "0" ] && sleep 0.1' \
+    '      fi' \
+    '      if curl -sf --max-time 2 -H "Metadata-Flavor: Google" http://169.254.169.254/computeMetadata/v1/project/project-id >/dev/null 2>&1; then' \
+    '        rm -f /root/.config/gcloud/gce /home/judge/.config/gcloud/gce 2>/dev/null || true' \
+    '        exit 0' \
+    '      fi' \
+    '    elif [ "${curl_rc}" -eq 28 ]; then' \
+    '      dead_ip_timeouts=$((dead_ip_timeouts + 1))' \
+    '      if [ "${dead_ip_timeouts}" -ge "${DEAD_IP_MAX_TIMEOUTS}" ]; then' \
+    '        echo "ERROR: metadata sidecar at ${META_IP} is not reachable (repeated bridge connection timeouts)." >&2' \
+    '        exit 1' \
+    '      fi' \
+    '    else' \
+    '      dead_ip_timeouts=0' \
+    '    fi' \
+    '  else' \
+    '    ip route replace unreachable 169.254.169.254/32 2>/dev/null || true' \
+    '    missing_dns=$((missing_dns + 1))' \
+    '    if [ "${missing_dns}" -ge "${MISSING_DNS_MAX}" ]; then' \
+    '      echo "ERROR: metadata sidecar is not running (DNS resolution for '\''metadata'\'' failed)." >&2' \
+    '      exit 1' \
     '    fi' \
     '  fi' \
-    '  sleep 0.5' \
+    '  [ "${POLL_SLEEP_SECONDS}" != "0" ] && sleep "${POLL_SLEEP_SECONDS}"' \
     'done' \
+    'echo "ERROR: timed out waiting for metadata sidecar to respond." >&2' \
+    'exit 1' \
     > /usr/local/bin/setup-google-cloud-metadata-route.sh \
     && chmod +x /usr/local/bin/setup-google-cloud-metadata-route.sh
 

@@ -36,13 +36,20 @@ run_cleanup() {
     exit 0
   fi
 
-  ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.cleanup_ip || true
+  if [ -f /run/google-cloud-cleanup-cap ]; then
+    (umask 077 && {
+      printf 'cap:%s\n' "$(tr -d ' \n' </run/google-cloud-cleanup-cap)"
+      ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true
+    } >/handoff/.cleanup_ip) 2>/dev/null || true
+  else
+    ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.cleanup_ip || true
+  fi
   if ! (umask 077 && python3 /usr/local/bin/google-cloud-admin-token.py >"${TOKEN_FILE}"); then
-    rm -f /handoff/.cleanup_ip 2>/dev/null || true
+    rm -f /handoff/.cleanup_ip /run/google-cloud-cleanup-cap 2>/dev/null || true
     log "ERROR: could not mint an admin token; resources may be left behind."
     exit 0
   fi
-  rm -f /handoff/.cleanup_ip 2>/dev/null || true
+  rm -f /handoff/.cleanup_ip /run/google-cloud-cleanup-cap 2>/dev/null || true
   export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE="${TOKEN_FILE}"
   GOOGLE_OAUTH_ACCESS_TOKEN="$(cat "${TOKEN_FILE}")"
   export GOOGLE_OAUTH_ACCESS_TOKEN
@@ -93,11 +100,17 @@ trap run_cleanup TERM INT
 # 127.0.0.11 forwards DNS queries to 169.254.169.254:53).
 printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions ndots:0\n' >/etc/resolv.conf 2>/dev/null || true
 
-# Block direct access to the host GCE metadata server and register this container's IP
-# with the metadata sidecar.
+# Block direct access to the host GCE metadata server and register a one-trial capability
+# (plus container IP fallback) with the metadata sidecar.
 ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
 mkdir -p /handoff
-ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.cleanup_ip || true
+CLEANUP_CAP="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+(umask 077 && printf '%s\n' "${CLEANUP_CAP}" >/run/google-cloud-cleanup-cap)
+(umask 077 && {
+  printf 'cap:%s\n' "${CLEANUP_CAP}"
+  ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true
+} >/handoff/.cleanup_ip) || true
+unset CLEANUP_CAP
 
 sleep infinity &
 wait $!

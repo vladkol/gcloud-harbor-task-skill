@@ -1598,14 +1598,296 @@ class MetadataIsolationAndAmbientAdcTests(unittest.TestCase):
                 dummy_broker = object.__new__(server.MultiStageTokenBroker)
                 dummy_broker._cleanup_ips = set()
 
-                # Non-matching IP does not match cleanup client, while .cleanup_ip is ingested and unlinked
+                # Legacy IP-only fallback: non-matching IP returns False while .cleanup_ip is ingested and unlinked
                 self.assertFalse(dummy_broker._is_cleanup_client("172.18.0.5"))
                 self.assertFalse(cleanup_ip_file.exists())
 
-                # Registered cleanup IP returns True
+                # Registered cleanup IP returns True when no capability was registered
                 self.assertTrue(dummy_broker._is_cleanup_client("172.18.0.9"))
             finally:
                 server.HANDOFF_DIR = orig_handoff
+
+    def test_stage_capability_authentication_and_snat_isolation(self) -> None:
+        import threading
+
+        meta_dir = SCRIPT_DIR.parent / "template" / "environment" / "metadata"
+        if str(meta_dir) not in sys.path:
+            sys.path.insert(0, str(meta_dir))
+        import server
+
+        prov_cap = "a" * 64
+        cleanup_cap = "b" * 64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            handoff_dir = pathlib.Path(tmp)
+            prov_file = handoff_dir / ".provision_ip"
+            cleanup_file = handoff_dir / ".cleanup_ip"
+            done_file = handoff_dir / ".provision_done"
+
+            prov_file.write_text(f"cap:{prov_cap}\n10.89.40.3\n", encoding="utf-8")
+            cleanup_file.write_text(
+                f"cap:{cleanup_cap}\n10.89.40.4\n", encoding="utf-8"
+            )
+
+            orig_handoff = server.HANDOFF_DIR
+            orig_done = server.PROVISION_DONE_FILE
+            server.HANDOFF_DIR = handoff_dir
+            server.PROVISION_DONE_FILE = done_file
+            try:
+                broker = object.__new__(server.MultiStageTokenBroker)
+                broker._mode_lock = threading.Lock()
+                broker._initial_mode = "auto"
+                broker._mode = "auto"
+                broker._admin_roles = ("inRole:roles/editor",)
+                broker._cleanup_ips = set()
+                broker._cleanup_caps = set()
+                broker._source_creds = None
+                broker.project_id = "test-proj"
+                broker._request = None
+
+                pre_done_cases = [
+                    # (label, client_ip, stage_cap, expected_mode)
+                    (
+                        "provision_cap_despite_podman_snat_ip",
+                        "10.89.40.1",
+                        prov_cap,
+                        "admin",
+                    ),
+                    ("provision_ip_without_cap_rejected", "10.89.40.3", "", "agent"),
+                    (
+                        "wrong_cap_from_provision_ip_rejected",
+                        "10.89.40.3",
+                        "c" * 64,
+                        "agent",
+                    ),
+                    ("main_container_without_cap", "10.89.40.5", "", "agent"),
+                    (
+                        "cleanup_cap_despite_podman_snat_ip",
+                        "10.89.40.1",
+                        cleanup_cap,
+                        "cleanup",
+                    ),
+                    ("cleanup_ip_without_cap_rejected", "10.89.40.4", "", "agent"),
+                ]
+                for label, ip, cap, expected in pre_done_cases:
+                    with self.subTest(phase="before_provision_done", case=label):
+                        self.assertEqual(
+                            broker.effective_mode(client_ip=ip, stage_cap=cap),
+                            expected,
+                        )
+
+                # Once .provision_done appears, provision capability is permanently revoked and .provision_ip unlinked,
+                # while cleanup capability continues to work for shutdown safety-net cleanup.
+                done_file.write_text("", encoding="utf-8")
+                post_done_cases = [
+                    (
+                        "provision_cap_revoked_after_done",
+                        "10.89.40.3",
+                        prov_cap,
+                        "agent",
+                    ),
+                    ("main_container_gets_agent", "10.89.40.5", "", "agent"),
+                    (
+                        "cleanup_cap_still_granted_after_done",
+                        "10.89.40.1",
+                        cleanup_cap,
+                        "cleanup",
+                    ),
+                    (
+                        "cleanup_ip_without_cap_still_rejected",
+                        "10.89.40.4",
+                        "",
+                        "agent",
+                    ),
+                ]
+                for label, ip, cap, expected in post_done_cases:
+                    with self.subTest(phase="after_provision_done", case=label):
+                        self.assertEqual(
+                            broker.effective_mode(client_ip=ip, stage_cap=cap),
+                            expected,
+                        )
+                self.assertFalse(prov_file.exists())
+                self.assertFalse(cleanup_file.exists())
+            finally:
+                server.HANDOFF_DIR = orig_handoff
+                server.PROVISION_DONE_FILE = orig_done
+
+    def test_handoff_watcher_unlinks_cleanup_registration_without_http_traffic(
+        self,
+    ) -> None:
+        import threading
+
+        meta_dir = SCRIPT_DIR.parent / "template" / "environment" / "metadata"
+        if str(meta_dir) not in sys.path:
+            sys.path.insert(0, str(meta_dir))
+        import server
+
+        cleanup_cap = "d" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            handoff_dir = pathlib.Path(tmp)
+            cleanup_file = handoff_dir / ".cleanup_ip"
+            cleanup_file.write_text(
+                f"cap:{cleanup_cap}\n10.89.40.4\n", encoding="utf-8"
+            )
+
+            orig_handoff = server.HANDOFF_DIR
+            orig_done = server.PROVISION_DONE_FILE
+            server.HANDOFF_DIR = handoff_dir
+            server.PROVISION_DONE_FILE = handoff_dir / ".provision_done"
+            try:
+                broker = object.__new__(server.MultiStageTokenBroker)
+                broker._mode_lock = threading.Lock()
+                broker._initial_mode = "auto"
+                broker._mode = "auto"
+                broker._cleanup_ips = set()
+                broker._cleanup_caps = set()
+
+                broker._poll_handoff_state_once()
+                self.assertFalse(
+                    cleanup_file.exists(),
+                    ".cleanup_ip must be ingested and unlinked proactively even when AGENT_AVAILABLE_ROLES=none",
+                )
+                self.assertEqual(
+                    broker.effective_mode(
+                        client_ip="10.89.40.1", stage_cap=cleanup_cap
+                    ),
+                    "cleanup",
+                )
+            finally:
+                server.HANDOFF_DIR = orig_handoff
+                server.PROVISION_DONE_FILE = orig_done
+
+    def test_metadata_handler_and_cleanup_helper_exchange_stage_capability_over_http(
+        self,
+    ) -> None:
+        import importlib.util
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from unittest import mock
+
+        meta_dir = SCRIPT_DIR.parent / "template" / "environment" / "metadata"
+        if str(meta_dir) not in sys.path:
+            sys.path.insert(0, str(meta_dir))
+        import server
+
+        admin_token_path = (
+            SCRIPT_DIR.parent
+            / "template"
+            / "environment"
+            / "scripts"
+            / "google-cloud-admin-token.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "google_cloud_admin_token", admin_token_path
+        )
+        assert spec and spec.loader
+        admin_token_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin_token_mod)
+
+        prov_cap = "e" * 64
+        cleanup_cap = "f" * 64
+
+        class _StaticCredSet:
+            def __init__(self, tok: str) -> None:
+                self.roles = ("inRole:roles/viewer",)
+                self._tok = tok
+
+            def get_token_payload(self) -> dict[str, object]:
+                return {
+                    "access_token": self._tok,
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            handoff_dir = pathlib.Path(tmp)
+            (handoff_dir / ".provision_ip").write_text(
+                f"cap:{prov_cap}\n10.89.40.3\n", encoding="utf-8"
+            )
+            (handoff_dir / ".cleanup_ip").write_text(
+                f"cap:{cleanup_cap}\n10.89.40.4\n", encoding="utf-8"
+            )
+            cap_file = handoff_dir / "cleanup_cap_local"
+            cap_file.write_text(f"{cleanup_cap}\n", encoding="utf-8")
+
+            orig_handoff = server.HANDOFF_DIR
+            orig_done = server.PROVISION_DONE_FILE
+            orig_broker = getattr(server.MetadataHandler, "broker", None)
+            server.HANDOFF_DIR = handoff_dir
+            server.PROVISION_DONE_FILE = handoff_dir / ".provision_done"
+
+            broker = object.__new__(server.MultiStageTokenBroker)
+            broker._mode_lock = threading.Lock()
+            broker._initial_mode = "auto"
+            broker._mode = "auto"
+            broker._allow_identity_token = False
+            broker._judge_unlock_secret = None
+            broker._admin_roles = ("inRole:roles/editor",)
+            broker._cleanup_ips = set()
+            broker._cleanup_caps = set()
+            broker._source_creds = None
+            broker._request = None
+            broker._admin_set = _StaticCredSet("ya29.admin-stage1")
+            broker._agent_set = _StaticCredSet("ya29.agent-stage2")
+            broker._judge_set = _StaticCredSet("ya29.judge")
+            broker.principal_email = "runner@test-proj.iam.gserviceaccount.com"
+            broker.project_id = "test-proj"
+            broker.numeric_project_id = "123456789"
+            broker.zone = "europe-west4-a"
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.MetadataHandler)
+            port = httpd.server_address[1]
+            server.MetadataHandler.broker = broker
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                token_url = f"http://127.0.0.1:{port}/computeMetadata/v1/instance/service-accounts/default/token"
+
+                # 1. Request without X-Metadata-Stage-Cap gets agent token even from 127.0.0.1 once cap is registered
+                req_no_cap = urllib.request.Request(
+                    token_url, headers={"Metadata-Flavor": "Google"}
+                )
+                with urllib.request.urlopen(req_no_cap, timeout=5) as resp:
+                    self.assertEqual(
+                        json.loads(resp.read())["access_token"], "ya29.agent-stage2"
+                    )
+
+                # 2. Request with provision X-Metadata-Stage-Cap gets admin token
+                req_prov = urllib.request.Request(
+                    token_url,
+                    headers={
+                        "Metadata-Flavor": "Google",
+                        server.STAGE_CAP_HEADER: prov_cap,
+                    },
+                )
+                with urllib.request.urlopen(req_prov, timeout=5) as resp:
+                    self.assertEqual(
+                        json.loads(resp.read())["access_token"], "ya29.admin-stage1"
+                    )
+
+                # 3. google-cloud-admin-token.py sends cleanup capability header and receives cleanup admin token
+                with (
+                    mock.patch.object(admin_token_mod, "METADATA_TOKEN_URL", token_url),
+                    mock.patch.object(
+                        admin_token_mod, "CLEANUP_CAP_FILE", str(cap_file)
+                    ),
+                    mock.patch.object(
+                        server,
+                        "ScopedCredentialSet",
+                        lambda *a, **kw: _StaticCredSet("ya29.cleanup-admin"),
+                    ),
+                ):
+                    self.assertEqual(
+                        admin_token_mod._fetch_from_sidecar(), "ya29.cleanup-admin"
+                    )
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                if orig_broker is not None:
+                    server.MetadataHandler.broker = orig_broker
+                server.HANDOFF_DIR = orig_handoff
+                server.PROVISION_DONE_FILE = orig_done
 
     def test_non_metadata_entrypoints_block_direct_host_metadata(self) -> None:
         template_dir = SCRIPT_DIR.parent / "template"
@@ -1627,6 +1909,7 @@ class MetadataIsolationAndAmbientAdcTests(unittest.TestCase):
             / "scripts"
             / "google-cloud-cleanup-entrypoint.sh",
             template_dir / "tests" / "resources" / "test.sh",
+            template_dir / "tests" / "resources" / "Dockerfile",
         ]
         for script_path in scripts_to_check:
             content = script_path.read_text(encoding="utf-8")
@@ -1639,6 +1922,14 @@ class MetadataIsolationAndAmbientAdcTests(unittest.TestCase):
                 "ip route del 169.254.169.254/32",
                 content,
                 msg=f"{script_path.name} must never delete the 169.254.169.254/32 route (would expose host metadata on GCE)",
+            )
+            self.assertNotIn(
+                "ip route replace 169.254.169.254/32 via",
+                content,
+                msg=(
+                    f"{script_path.name} must never route 169.254.169.254/32 over the bridge "
+                    "(triggers Podman netavark MASQUERADE SNAT; use loopback forwarder instead)"
+                ),
             )
 
     def test_dns_forwarder_udp_and_tcp(self) -> None:

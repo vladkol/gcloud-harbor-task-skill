@@ -7,10 +7,12 @@ explicitly set and the sidecar is already unreachable. Never accesses the host G
 server directly.
 """
 
+import contextlib
 import json
 import os
 import sys
 import urllib.request
+from pathlib import Path
 
 import task_identity
 from google.auth import downscoped
@@ -19,12 +21,19 @@ from google.auth.transport.requests import Request
 METADATA_TOKEN_URL = (
     "http://metadata/computeMetadata/v1/instance/service-accounts/default/token"
 )
+CLEANUP_CAP_FILE = "/run/google-cloud-cleanup-cap"
+STAGE_CAP_HEADER = "X-Metadata-Stage-Cap"
 
 
 def _fetch_from_sidecar() -> str:
-    req = urllib.request.Request(
-        METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}
-    )
+    headers = {"Metadata-Flavor": "Google"}
+    cap_path = Path(CLEANUP_CAP_FILE)
+    if cap_path.is_file():
+        with contextlib.suppress(OSError):
+            cap = cap_path.read_text(encoding="utf-8").strip()
+            if cap:
+                headers[STAGE_CAP_HEADER] = cap
+    req = urllib.request.Request(METADATA_TOKEN_URL, headers=headers)
     with urllib.request.urlopen(req, timeout=15) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
         token = payload.get("access_token")

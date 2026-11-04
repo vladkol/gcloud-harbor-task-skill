@@ -58,11 +58,14 @@ Each server has one static file, which is a valid Harbor `--mcp-config` file **a
 | Field | Read by | Meaning |
 |---|---|---|
 | `type`, `url` | **Harbor** | Transport (`http` becomes `streamable-http`) and the **proxied** URL the agent connects to |
-| `httpUrl` | proxy | The **real** server URL; must be `https://*.googleapis.com/...` |
+| `httpUrl` | proxy & Stage 1 | The **real** server URL; must be `https://*.googleapis.com/...` |
 | `authProviderType` | (documentation) | `google_credentials` (OAuth 2.0) or `api_key` |
-| `credentials` | proxy & Stage 1 | Whose credential to use: `agent` (default), `api_key`, or `adc` (see below) |
+| `credentials` | proxy & Stage 1 | Whose credential to use: `agent` (default), `api_key`, `adc`, or `host_adc` (see below) |
 | `api_key_env` | Stage 1 & proxy | For `credentials: "api_key"`, the environment variable name exported in `main` (e.g. `DEVELOPERKNOWLEDGE_API_KEY` or `GOOGLE_API_KEY`) holding a trial-scoped API key restricted to `required_apis` |
-| `required_apis` | Stage 1 | APIs the provision entrypoint enables (with admin credentials) |
+| `user_project_env` | proxy | Optional env var (e.g. `OPERATOR_AGENT_PROJECT`) overriding `X-Goog-User-Project` instead of `GOOGLE_CLOUD_PROJECT`; returns HTTP 400 if unset |
+| `force_project_arg_env` | proxy | Optional env var (e.g. `OPERATOR_AGENT_PROJECT`) enforcing `arguments.project = "projects/<id>"` on JSON-RPC `tools/call` requests |
+| `timeout_seconds` | proxy | Optional upstream read timeout in seconds (default `600`; `1200` for `autocloud`) |
+| `required_apis` | Stage 1 | APIs the provision entrypoint enables when the server is listed in `GOOGLE_MCP_SERVERS` (or for `api_key` servers referenced by plugins/skills) |
 | `required_roles` | (documentation) | Roles the identity needs. For `agent` servers, add them to `AGENT_AVAILABLE_ROLES` |
 
 The tricks that make this work:
@@ -71,21 +74,21 @@ The tricks that make this work:
 - **The two URLs must match.** `url` must be exactly `http://google-mcp-proxy:9099/` + `httpUrl` without `https://`. The proxy checks this at startup and ignores (with a warning) a server whose `url` doesn't match.
 - **Two copies of the same file.** On the host, you pass `<task>/environment/mcp/<name>.json` to `--mcp-config`. Inside the image, the proxy and provisioning read the copy at `/etc/google-cloud-task/mcp/` (`COPY mcp/` in the Dockerfile). Both come from the same source file.
 
-## Why two switches (`GOOGLE_MCP_SERVERS` *and* `--mcp-config`)
+## Why two switches (`GOOGLE_MCP_SERVERS` *and* `--mcp-config`) for standalone MCP
 
 - **`--mcp-config` is the agent switch.** Harbor writes the server into the agent's config. Harbor does **not** tell the task containers which `--mcp-config` files were passed.
 - **`GOOGLE_MCP_SERVERS` is the environment switch.** It reaches the containers through Compose interpolation and `task.toml`'s `GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"`, and drives two things:
   - **Stage 1** enables each listed server's `required_apis` (and provisions restricted API keys for `credentials: "api_key"` servers).
-  - **The proxy** forwards only to listed servers. The `mcp/*.json` files are baked into every image, `main` included, so an agent could find the proxy address. Without this gate, an agent in a "no MCP" run could still use it, which would ruin with/without comparisons.
+  - **The proxy** forwards only to allow-listed servers (those in `GOOGLE_MCP_SERVERS` plus any servers declared inside staged plugins). The `mcp/*.json` files are baked into every image, `main` included, so an agent could find the proxy address. Without this gate, an agent in a "no MCP / no plugin" baseline run could still use it, which would ruin with/without comparisons.
 
-If only `--mcp-config` is given, the agent sees the server but the proxy returns 403. If only the variable is given, the APIs get enabled (and any `api_key_env` is exported) but the agent has no MCP server configured.
+If only `--mcp-config` is given (with no plugin), the agent sees the server but the proxy returns 403. If only `GOOGLE_MCP_SERVERS` is given, the APIs get enabled (and any `api_key_env` is exported) but the agent has no MCP server configured.
 
-## Three authentication classes for MCP servers
+## Four authentication classes for MCP servers
 
 1. **Public / principal-less Google MCP servers (`credentials: "api_key"`, e.g. `google-developer-knowledge`):**
    - These servers expose public catalog/documentation data and do not require an IAM principal, or they reject downscoped STS Credential Access Boundary tokens.
-   - When enabled (either via `GOOGLE_MCP_SERVERS=google-developer-knowledge`, or because a staged plugin or task skill references its `api_key_env`, e.g. a plugin MCP config with `${DEVELOPERKNOWLEDGE_API_KEY}`), Stage 1 creates a trial-scoped Google Cloud API key restricted exclusively to the server's `required_apis` (`--api-target=service=developerknowledge.googleapis.com`), exports it under `api_key_env` (`DEVELOPERKNOWLEDGE_API_KEY`) in `agent_env.sh`, and records its resource name in `/handoff/api_keys.txt`.
-   - This lets the agent reach the server both through `google-mcp-proxy` (`--mcp-config`, where the proxy injects `X-Goog-Api-Key` and omits `X-Goog-User-Project` so Google's API gateway does not check `serviceusage.services.use` against an absent OAuth Bearer token) **and** directly by its original domain name (`https://developerknowledge.googleapis.com/...` via skills such as `retrieving-developer-knowledge`) without ever exposing an unrestricted token.
+   - When enabled (either via `GOOGLE_MCP_SERVERS=google-developer-knowledge`, or because a staged plugin bundles the server or references its `api_key_env`), Stage 1 creates a trial-scoped Google Cloud API key restricted exclusively to the server's `required_apis` (`--api-target=service=developerknowledge.googleapis.com`), exports it under `api_key_env` (`DEVELOPERKNOWLEDGE_API_KEY`) in `agent_env.sh`, and records its resource name in `/handoff/api_keys.txt`.
+   - This lets the agent reach the server both through `google-mcp-proxy` (where the proxy injects `X-Goog-Api-Key` and omits `X-Goog-User-Project`) **and** directly by its original domain name (`https://developerknowledge.googleapis.com/...` via skills such as `retrieving-developer-knowledge`) without ever exposing an unrestricted token.
    - Stage 3.3 and the `cleanup` safety-net service automatically delete all keys in `/handoff/api_keys.txt` when the trial ends.
 
 2. **Google Cloud resource MCP servers (`credentials: "agent"`, e.g. `bigquery`, `cloud-run`, `storage`, `compute`, `gke`, `cloud-sql`, `alloydb`, `logging`, `monitoring`, `network-management`, `cloud-assist`):**
@@ -93,7 +96,11 @@ If only `--mcp-config` is given, the agent sees the server but the proxy returns
    - Both `google-mcp-proxy` and direct `curl` calls in `main` use the agent's **own downscoped OAuth 2.0 access token** from the metadata sidecar (`gcloud auth print-access-token`), so MCP calls can never exceed `AGENT_AVAILABLE_ROLES`.
    - When enabling one of these servers for a task, include its `required_roles` (`inRole:roles/mcp.toolUser`, `inRole:roles/serviceusage.serviceUsageConsumer`, plus the product role) in the task's `AGENT_AVAILABLE_ROLES`.
 
-3. **Custom MCP servers deployed on Cloud Run:**
+3. **1P user-bound Google MCP servers (`credentials: "host_adc"`, e.g. `autocloud`):**
+   - Servers such as Cloud Operator (`https://geminicloudassist.googleapis.com/mcp/autocloud`) require the human user's own OAuth token (from host `GOOGLE_ADC_JSON` in local `-e docker` / `-e podman` runs, bypassing `GOOGLE_TASK_RUNNER_SA` service-account impersonation) and route through a dedicated Operator host project (`export OPERATOR_AGENT_PROJECT=autocloud-1p-management`) even when `userQuery` inspects resources in the trial's `GOOGLE_CLOUD_PROJECT`.
+   - `google-mcp-proxy` mints the user token directly from `GOOGLE_ADC_JSON` (never exposing it to `main`), sets `X-Goog-User-Project: $OPERATOR_AGENT_PROJECT`, enforces `arguments.project = "projects/$OPERATOR_AGENT_PROJECT"` on JSON-RPC `tools/call` payloads, and extends the upstream stream timeout to `1200` seconds. When `OPERATOR_AGENT_PROJECT` and `autocloud` are active, `main` also installs an always-on rule informing the agent of its Cloud Operator project and workload project.
+
+4. **Custom MCP servers deployed on Cloud Run:**
    - Custom MCP servers running on authenticated Cloud Run services require an **OIDC identity token** (`Authorization: Bearer $(gcloud auth print-identity-token --audiences=https://<service-url>)`) and `roles/run.invoker`.
    - Set `IDENTITY_ENDPOINT_ENABLED = "true"` in `[environment.env]` (and `[verifier.env]` if verified in Stage 3) so the metadata server enables `/computeMetadata/v1/instance/service-accounts/default/identity`.
 
@@ -101,8 +108,8 @@ If only `--mcp-config` is given, the agent sees the server but the proxy returns
 
 Tasks can run in any combination of plugins, skills and MCP servers (see [`running-sxs-experiments.md`](./running-sxs-experiments.md) for running side-by-side permutation experiments):
 
-- **Neither (baseline):** leave `HARBOR_PLUGINS_DIR` and `GOOGLE_MCP_SERVERS` unset, and omit `--mcp-config` and `--skill`.
-- **Plugins only (`HARBOR_PLUGINS_DIR`):** point it at a host folder with one or more plugins (for example a local fork of `google-cloud-developer`). Stage 1 stages them as `/agent_handoff/plugins`, creates restricted keys for any `api_key_env` the plugins reference (such as `DEVELOPERKNOWLEDGE_API_KEY` for a plugin's own Developer Knowledge MCP server), and `main` installs them for agy, Claude Code and Codex. Plugins can also be bundled in a task under `provision/plugins/`; standalone skills under `provision/skills/` or with Harbor's `--skill <path-or-url>`.
+- **Neither (baseline):** leave `HARBOR_PLUGINS_DIR` and `GOOGLE_MCP_SERVERS` unset, and omit `--mcp-config` and `--skill`. All MCP endpoints are off by default (403).
+- **Plugins only (`HARBOR_PLUGINS_DIR`):** point it at a host folder with one or more plugins (for example a local fork of `google-cloud-developer` or `google-cloud-developer-and-operator`). Stage 1 stages them into `/agent_handoff/plugins`, automatically rewrites any Google MCP URLs matching `environment/mcp/*.json` (across `mcp_config.json`, `com.google.antigravity/mcp_config.json`, `.mcp.json`, `mcp.json`, and `gemini-extension.json`) to `http://google-mcp-proxy:9099/...` while preserving per-server timeouts, records them in `plugins.json` `mcp_servers` so `google-mcp-proxy` allow-lists them after `.provision_done`, provisions restricted keys for any `api_key` servers, and `main` installs the plugins for agy, Claude Code and Codex. Non-`api_key` sandbox APIs are not pre-enabled unless listed in `GOOGLE_MCP_SERVERS` (allowing skills to enable APIs if needed).
 - **MCP only:** set `GOOGLE_MCP_SERVERS=google-developer-knowledge` and pass `--mcp-config <task>/environment/mcp/google-developer-knowledge.json` (`cloud_build_runner.py` derives `GOOGLE_MCP_SERVERS` from `--mcp-config`).
 - **Plugins + MCP:** both of the above. A plugin's own MCP server and a `--mcp-config` server can coexist under different names.
 - **Per-run extra instructions (`HARBOR_MORE_INSTRUCTIONS`):**

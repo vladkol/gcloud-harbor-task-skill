@@ -186,13 +186,40 @@ print("Installed plugins for agy, Claude Code and Codex: " + ", ".join(p["name"]
 PLUGINPY
 }
 
+install_operator_agent_rule() {
+  local op_proj="${OPERATOR_AGENT_PROJECT:-}"
+  op_proj="${op_proj#projects/}"
+  [ -n "${op_proj}" ] || return 0
+  local active=false
+  if [[ ",${GOOGLE_MCP_SERVERS//[[:space:]]/}," == *,autocloud,* ]]; then
+    active=true
+  elif [ -f /agent_handoff/plugins/plugins.json ] && jq -e '(.mcp_servers // []) | index("autocloud") != null' /agent_handoff/plugins/plugins.json >/dev/null 2>&1; then
+    active=true
+  fi
+  [ "${active}" = "true" ] || return 0
+  local body="The user's Cloud Operator project (\`autocloud\` MCP server) is \`${op_proj}\`: pass \`project: \"projects/${op_proj}\"\` and omit \`agentId\` when calling \`ask_cloud_operator\` (do not ask the user which Cloud Operator project to use). Unless the user explicitly names another target project, workload resources live in Google Cloud project \`${GOOGLE_CLOUD_PROJECT:-}\`, so always include the target project ID explicitly in \`userQuery\`."
+  mkdir -p /root/.gemini/config/rules /root/.agents/rules /root/.claude /root/.codex
+  for rf in /root/.gemini/config/rules/cloud-operator-project.md /root/.agents/rules/cloud-operator-project.md; do
+    cat <<EOF >"${rf}"
+---
+trigger: always_on
+description: Cloud Operator project configuration
+---
+${body}
+EOF
+  done
+  printf '\n%s\n' "${body}" >>/root/.claude/CLAUDE.md
+  printf '\n%s\n' "${body}" >>/root/.codex/AGENTS.md
+}
+
 install_task_skills
 install_agent_plugins || echo "WARNING: plugin installation failed" >&2
+install_operator_agent_rule
 chmod -R a+rX /etc/google-cloud-task/skills 2>/dev/null || true
 
-# Google remote MCP servers are not configured here: Harbor writes each agent's native MCP
-# config from `harbor run --mcp-config environment/mcp/<name>.json`, and
-# the agent reaches them through the `google-mcp-proxy` service without any credentials.
+# Explicit Google remote MCP servers come from `harbor run --mcp-config environment/mcp/<name>.json`;
+# plugin-bundled Google MCP servers are rewritten by Stage 1 to reach `google-mcp-proxy` directly
+# without exposing credentials to `main`.
 
 touch /tmp/.google_cloud_task_ready
 

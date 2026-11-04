@@ -6,23 +6,20 @@
 # verifier (/handoff).
 set -uo pipefail
 
-export HANDOFF_DIR=/handoff
-export AGENT_HANDOFF_DIR=/agent_handoff
-export RESOURCES_FILE=/handoff/resources.txt
-export AGENT_ENV_FILE=/handoff/agent_env.sh
-export TF_STATE_DIR=/handoff/tfstate
-export TF_PLUGIN_DIR=/opt/terraform-plugins
-export TF_DATA_DIR=/tmp/tfdata
-RESOURCE_SUFFIX="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+export HANDOFF_DIR="${HANDOFF_DIR:-/handoff}"
+export AGENT_HANDOFF_DIR="${AGENT_HANDOFF_DIR:-/agent_handoff}"
+export RESOURCES_FILE="${RESOURCES_FILE:-${HANDOFF_DIR}/resources.txt}"
+export AGENT_ENV_FILE="${AGENT_ENV_FILE:-${HANDOFF_DIR}/agent_env.sh}"
+export TF_STATE_DIR="${TF_STATE_DIR:-${HANDOFF_DIR}/tfstate}"
+export TF_PLUGIN_DIR="${TF_PLUGIN_DIR:-/opt/terraform-plugins}"
+export TF_DATA_DIR="${TF_DATA_DIR:-/tmp/tfdata}"
+RESOURCE_SUFFIX="${RESOURCE_SUFFIX:-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
 export RESOURCE_SUFFIX
 
-LOG=/handoff/provision.log
-mkdir -p "${HANDOFF_DIR}" "${AGENT_HANDOFF_DIR}" "${TF_DATA_DIR}"
-# The metadata sidecar serves admin tokens only to this container's IP (until .provision_done).
-ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.provision_ip || true
-: >"${RESOURCES_FILE}"
-: >"${LOG}"
-chmod 0644 "${LOG}"
+LOG="${LOG:-${HANDOFF_DIR}/provision.log}"
+API_CREATE_ATTEMPTS="${PROVISION_API_CREATE_ATTEMPTS:-6}"
+API_RETRY_DELAY_SEC="${PROVISION_API_RETRY_DELAY_SEC:-3}"
+GEMINI_AUTO_KEY_DISPLAY_NAME="HARBOR_GEMINI_API_KEY_AUTO"
 
 log() { echo "[provision] $*" | tee -a "${LOG}" >&2; }
 
@@ -32,6 +29,174 @@ is_disabled() {
     *) return 1 ;;
   esac
 }
+
+# Cold-project `apikeys.googleapis.com` Service Usage cache frequently lags 5-25s right after
+# `gcloud services enable apikeys.googleapis.com`. Retry boundedly and check `api-keys list`
+# before re-creating so LRO poll timeouts never produce orphan keys. Never send gcloud output
+# to ${LOG}: `api-keys create` echoes `keyString` in its operation response.
+create_or_find_api_key() {
+  local display_name="$1" reuse_first="$2"
+  shift 2
+  local target_flags=("$@")
+  local attempt=1 delay op_json
+  RESOLVED_API_KEY_NAME=""
+  RESOLVED_API_KEY_STRING=""
+  RESOLVED_API_KEY_REUSED="false"
+
+  if [ "${reuse_first}" = "true" ]; then
+    RESOLVED_API_KEY_NAME="$(gcloud services api-keys list --project="${PROJECT_ID}" \
+      --filter="displayName=${display_name}" --sort-by=createTime \
+      --format="value(name)" 2>/dev/null | head -n1 || true)"
+    if [[ "${RESOLVED_API_KEY_NAME}" == projects/*/locations/*/keys/* ]]; then
+      RESOLVED_API_KEY_REUSED="true"
+      return 0
+    fi
+    RESOLVED_API_KEY_NAME=""
+  fi
+
+  while [ "${attempt}" -le "${API_CREATE_ATTEMPTS}" ]; do
+    if [ "${attempt}" -gt 1 ]; then
+      RESOLVED_API_KEY_NAME="$(gcloud services api-keys list --project="${PROJECT_ID}" \
+        --filter="displayName=${display_name}" --sort-by=createTime \
+        --format="value(name)" 2>/dev/null | head -n1 || true)"
+      if [[ "${RESOLVED_API_KEY_NAME}" == projects/*/locations/*/keys/* ]]; then
+        return 0
+      fi
+      RESOLVED_API_KEY_NAME=""
+    fi
+
+    op_json="$(gcloud services api-keys create \
+      --project="${PROJECT_ID}" \
+      --display-name="${display_name}" \
+      "${target_flags[@]}" \
+      --format=json 2>/dev/null || true)"
+    RESOLVED_API_KEY_NAME="$(printf '%s' "${op_json}" | jq -r '.response.name // .name // empty' 2>/dev/null || true)"
+    RESOLVED_API_KEY_STRING="$(printf '%s' "${op_json}" | jq -r '.response.keyString // .keyString // empty' 2>/dev/null || true)"
+    unset op_json
+
+    if [[ "${RESOLVED_API_KEY_NAME}" != projects/*/locations/*/keys/* ]]; then
+      RESOLVED_API_KEY_STRING=""
+      RESOLVED_API_KEY_NAME="$(gcloud services api-keys list --project="${PROJECT_ID}" \
+        --filter="displayName=${display_name}" --sort-by=createTime \
+        --format="value(name)" 2>/dev/null | head -n1 || true)"
+    fi
+    if [[ "${RESOLVED_API_KEY_NAME}" == projects/*/locations/*/keys/* ]]; then
+      return 0
+    fi
+    RESOLVED_API_KEY_NAME=""
+
+    if [ "${attempt}" -lt "${API_CREATE_ATTEMPTS}" ]; then
+      delay=$((API_RETRY_DELAY_SEC * attempt))
+      log "Waiting ${delay}s for apikeys.googleapis.com readiness before retrying '${display_name}' (${attempt}/${API_CREATE_ATTEMPTS})..."
+      [ "${delay}" -gt 0 ] && sleep "${delay}"
+    fi
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+read_api_key_string() {
+  local key_name="$1" attempt=1 delay key_val=""
+  while [ "${attempt}" -le 3 ]; do
+    key_val="$(gcloud services api-keys get-key-string "${key_name}" \
+      --project="${PROJECT_ID}" --format="value(keyString)" 2>/dev/null || true)"
+    if [ -n "${key_val}" ]; then
+      printf '%s' "${key_val}"
+      return 0
+    fi
+    if [ "${attempt}" -lt 3 ]; then
+      delay=$((API_RETRY_DELAY_SEC > 0 ? 2 * attempt : 0))
+      [ "${delay}" -gt 0 ] && sleep "${delay}"
+    fi
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+# Create a trial-scoped API key restricted to specific APIs, export its env var in AGENT_ENV_FILE,
+# and record the key resource name in ${HANDOFF_DIR}/api_keys.txt for Stage 3.3 and shutdown cleanup.
+provision_restricted_api_key() {
+  local server_name="$1" env_var="$2" target_apis="$3"
+  local target_flags=() api key_name key_str
+  for api in ${target_apis}; do
+    [ "${api}" = "apikeys.googleapis.com" ] && continue
+    target_flags+=("--api-target=service=${api}")
+  done
+  if [ "${#target_flags[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if ! create_or_find_api_key "harbor-${server_name}-${RESOURCE_SUFFIX}" "false" "${target_flags[@]}"; then
+    log "WARNING: could not create restricted API key for '${server_name}'."
+    return 0
+  fi
+  key_name="${RESOLVED_API_KEY_NAME}"
+  key_str="${RESOLVED_API_KEY_STRING}"
+  unset RESOLVED_API_KEY_NAME RESOLVED_API_KEY_STRING RESOLVED_API_KEY_REUSED
+
+  printf '%s\n' "${key_name}" >>"${HANDOFF_DIR}/api_keys.txt"
+  chmod 0600 "${HANDOFF_DIR}/api_keys.txt"
+  if [ -z "${key_str}" ]; then
+    key_str="$(read_api_key_string "${key_name}" || true)"
+  fi
+  if [ -n "${key_str}" ] && [ -n "${env_var}" ]; then
+    printf 'export %s=%q\n' "${env_var}" "${key_str}" >>"${AGENT_ENV_FILE}"
+    log "Provisioned restricted API key (${env_var}) for '${server_name}'."
+  fi
+}
+
+# Gemini API key for the agent (host GEMINI_API_KEY=auto, passed here as GEMINI_API_KEY_REQUEST).
+# Project-level and reused across trials (display name HARBOR_GEMINI_API_KEY_AUTO, restricted to
+# generativelanguage.googleapis.com), so it is deliberately NOT recorded in api_keys.txt.
+provision_gemini_api_key_auto() {
+  local key_name key_str reused
+  if ! gcloud services enable apikeys.googleapis.com generativelanguage.googleapis.com \
+    --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
+    log "ERROR: could not enable generativelanguage.googleapis.com / apikeys.googleapis.com (GEMINI_API_KEY=auto)."
+    return 1
+  fi
+  if ! create_or_find_api_key "${GEMINI_AUTO_KEY_DISPLAY_NAME}" "true" \
+    "--api-target=service=generativelanguage.googleapis.com"; then
+    log "ERROR: could not create or find API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (GEMINI_API_KEY=auto)."
+    return 1
+  fi
+  key_name="${RESOLVED_API_KEY_NAME}"
+  key_str="${RESOLVED_API_KEY_STRING}"
+  reused="${RESOLVED_API_KEY_REUSED}"
+  unset RESOLVED_API_KEY_NAME RESOLVED_API_KEY_STRING RESOLVED_API_KEY_REUSED
+
+  if [ "${reused}" = "true" ]; then
+    log "Reusing Gemini API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (${key_name})."
+  else
+    log "Created Gemini API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (${key_name})."
+  fi
+  if [ -z "${key_str}" ]; then
+    key_str="$(read_api_key_string "${key_name}" || true)"
+  fi
+  if [ -z "${key_str}" ]; then
+    log "ERROR: could not read the key string of ${key_name} (GEMINI_API_KEY=auto)."
+    return 1
+  fi
+  printf 'export GEMINI_API_KEY=%q\n' "${key_str}" >>"${AGENT_ENV_FILE}"
+  log "Exported GEMINI_API_KEY for the agent from ${GEMINI_AUTO_KEY_DISPLAY_NAME}."
+}
+
+if [ "${PROVISION_FUNCTIONS_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+mkdir -p "${HANDOFF_DIR}" "${AGENT_HANDOFF_DIR}" "${TF_DATA_DIR}"
+# The metadata sidecar serves admin tokens only to requests carrying this container's capability
+# (until .provision_done), preventing both cross-container escalation and bridge SNAT mismatches.
+PROVISION_STAGE_CAP="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+(umask 077 && printf '%s\n' "${PROVISION_STAGE_CAP}" >/run/google-cloud-stage-cap)
+(umask 077 && {
+  printf 'cap:%s\n' "${PROVISION_STAGE_CAP}"
+  ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true
+} >"${HANDOFF_DIR}/.provision_ip") || true
+unset PROVISION_STAGE_CAP
+: >"${RESOURCES_FILE}"
+: >"${LOG}"
+chmod 0644 "${LOG}"
 
 finish() {
   local rc="$1"
@@ -47,6 +212,7 @@ finish() {
     cp -f "${LOG}" "${AGENT_HANDOFF_DIR}/provision.log"
   fi
   chmod 0444 "${AGENT_HANDOFF_DIR}/resources.txt" "${AGENT_HANDOFF_DIR}/agent_env.sh" 2>/dev/null || true
+  rm -f /handoff/.provision_ip /run/google-cloud-stage-cap 2>/dev/null || true
   printf '%s\n' "${rc}" >/handoff/.provision_rc
   printf '%s\n' "${rc}" >"${AGENT_HANDOFF_DIR}/.provision_rc"
   touch /handoff/.provision_done "${AGENT_HANDOFF_DIR}/.provision_done"
@@ -205,7 +371,10 @@ if plugins:
 STAGEPY
 }
 stage_plugins 2>>"${LOG}" || log "WARNING: plugin staging failed; see above."
-[ -d "${AGENT_HANDOFF_DIR}/plugins" ] && chmod -R a+rX "${AGENT_HANDOFF_DIR}/plugins"
+if [ -d "${AGENT_HANDOFF_DIR}/plugins" ]; then
+  python3 /usr/local/bin/google-cloud-mcp-proxy.py --rewrite-plugin-mcp "${AGENT_HANDOFF_DIR}/plugins" 2>>"${LOG}" || log "WARNING: plugin MCP rewrite failed; see above."
+  chmod -R a+rX "${AGENT_HANDOFF_DIR}/plugins"
+fi
 
 # Run context (HARBOR_RUN_CONTEXT, base64 JSON from cloud_build_runner.py: the `harbor run` command
 # line and non-secret environment). Kept in /handoff (verifier, judge, collected artifacts), not
@@ -220,45 +389,6 @@ if [ -n "${HARBOR_RUN_CONTEXT:-}" ]; then
 fi
 unset HARBOR_RUN_CONTEXT
 
-# Create a trial-scoped API key restricted to specific APIs, export its env var in AGENT_ENV_FILE,
-# and record the key resource name in /handoff/api_keys.txt for Stage 3.3 and shutdown cleanup.
-provision_restricted_api_key() {
-  local server_name="$1" env_var="$2" target_apis="$3"
-  local target_flags=() api op_json key_name key_str
-  for api in ${target_apis}; do
-    [ "${api}" = "apikeys.googleapis.com" ] && continue
-    target_flags+=("--api-target=service=${api}")
-  done
-  if [ "${#target_flags[@]}" -eq 0 ]; then
-    return 0
-  fi
-  # Redirect away from ${LOG} because gcloud services api-keys create echoes keyString in Result.
-  op_json="$(gcloud services api-keys create \
-    --project="${PROJECT_ID}" \
-    --display-name="harbor-${server_name}-${RESOURCE_SUFFIX}" \
-    "${target_flags[@]}" \
-    --format=json 2>/dev/null || true)"
-  key_name="$(printf '%s' "${op_json}" | jq -r '.response.name // .name // empty' 2>/dev/null || true)"
-  if [[ "${key_name}" != projects/*/locations/*/keys/* ]]; then
-    key_name="$(gcloud services api-keys list \
-      --project="${PROJECT_ID}" \
-      --filter="displayName=harbor-${server_name}-${RESOURCE_SUFFIX}" \
-      --format="value(name)" 2>/dev/null | head -n1 || true)"
-  fi
-  if [ -z "${key_name}" ]; then
-    log "WARNING: could not create restricted API key for '${server_name}'."
-    return 0
-  fi
-  printf '%s\n' "${key_name}" >>/handoff/api_keys.txt
-  chmod 0600 /handoff/api_keys.txt
-  key_str="$(gcloud services api-keys get-key-string "${key_name}" \
-    --project="${PROJECT_ID}" --format="value(keyString)" 2>/dev/null || true)"
-  if [ -n "${key_str}" ] && [ -n "${env_var}" ]; then
-    printf 'export %s=%q\n' "${env_var}" "${key_str}" >>"${AGENT_ENV_FILE}"
-    log "Provisioned restricted API key (${env_var}) for '${server_name}'."
-  fi
-}
-
 # Google remote MCP servers (opt-in via GOOGLE_MCP_SERVERS, see environment/mcp/<name>.json):
 # enable the APIs each selected server needs, and provision restricted API keys for `api_key`
 # servers so both `google-mcp-proxy` and direct domain calls (e.g. skill REST fallbacks) work.
@@ -269,20 +399,22 @@ enable_google_mcp_apis() {
     name="$(printf '%s' "${name}" | tr -d '[:space:]')"
     [ -n "${name}" ] || continue
     config="/etc/google-cloud-task/mcp/${name}.json"
-    apis="$(jq -r --arg n "${name}" '.mcpServers[$n].required_apis // empty | join(" ")' "${config}" 2>/dev/null || true)"
-    if [ -z "${apis}" ]; then
-      log "WARNING: unknown Google MCP server '${name}' (no ${config} with required_apis); skipped."
+    if [ ! -f "${config}" ]; then
+      log "WARNING: unknown Google MCP server '${name}' (no ${config}); skipped."
       continue
     fi
-    # shellcheck disable=SC2086 # intentional word splitting of the API list
-    if gcloud services enable ${apis} --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
-      log "Enabled APIs for Google MCP server '${name}': ${apis}"
-    else
-      log "WARNING: could not enable APIs for Google MCP server '${name}' (${apis}); it may not work."
+    apis="$(jq -r --arg n "${name}" '(.mcpServers[$n].required_apis // []) | join(" ")' "${config}" 2>/dev/null || true)"
+    if [ -n "${apis}" ]; then
+      # shellcheck disable=SC2086 # intentional word splitting of the API list
+      if gcloud services enable ${apis} --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
+        log "Enabled APIs for Google MCP server '${name}': ${apis}"
+      else
+        log "WARNING: could not enable APIs for Google MCP server '${name}' (${apis}); it may not work."
+      fi
     fi
     cred_mode="$(jq -r --arg n "${name}" '.mcpServers[$n].credentials // "agent"' "${config}" 2>/dev/null || true)"
     api_key_env="$(jq -r --arg n "${name}" '.mcpServers[$n].api_key_env // empty' "${config}" 2>/dev/null || true)"
-    if [ "${cred_mode}" = "api_key" ] && [ -n "${api_key_env}" ]; then
+    if [ "${cred_mode}" = "api_key" ] && [ -n "${api_key_env}" ] && [ -n "${apis}" ]; then
       provision_restricted_api_key "${name}" "${api_key_env}" "${apis}"
     fi
   done
@@ -293,11 +425,12 @@ if [ -n "${GOOGLE_MCP_SERVERS:-}" ]; then
 fi
 
 # API keys referenced by plugins and task skills: any `credentials: "api_key"` server in
-# /etc/google-cloud-task/mcp whose `api_key_env` (e.g. DEVELOPERKNOWLEDGE_API_KEY) appears in a
-# staged plugin or skill (MCP configs such as `${DEVELOPERKNOWLEDGE_API_KEY}`, or REST fallbacks in
-# SKILL.md) gets its APIs enabled and a trial-scoped restricted key, like GOOGLE_MCP_SERVERS does.
+# /etc/google-cloud-task/mcp whose server name is bundled in a staged plugin (`plugins.json`
+# `mcp_servers`) or whose `api_key_env` (e.g. DEVELOPERKNOWLEDGE_API_KEY) appears in a staged
+# plugin or skill gets its APIs enabled and a trial-scoped restricted key.
 provision_referenced_api_keys() {
-  local config name apis cred_mode api_key_env dirs=()
+  local config name apis cred_mode api_key_env referenced dirs=()
+  local plugins_index="${AGENT_HANDOFF_DIR}/plugins/plugins.json"
   for d in "${AGENT_HANDOFF_DIR}/plugins" "${AGENT_HANDOFF_DIR}/task_skills"; do
     [ -d "${d}" ] && dirs+=("${d}")
   done
@@ -308,9 +441,16 @@ provision_referenced_api_keys() {
     cred_mode="$(jq -r --arg n "${name}" '.mcpServers[$n].credentials // "agent"' "${config}" 2>/dev/null || true)"
     api_key_env="$(jq -r --arg n "${name}" '.mcpServers[$n].api_key_env // empty' "${config}" 2>/dev/null || true)"
     [ "${cred_mode}" = "api_key" ] && [ -n "${api_key_env}" ] || continue
-    grep -rqsF -- "${api_key_env}" "${dirs[@]}" || continue
+    referenced=false
+    if [ -f "${plugins_index}" ] && jq -e --arg n "${name}" '(.mcp_servers // []) | index($n) != null' "${plugins_index}" >/dev/null 2>&1; then
+      referenced=true
+    elif grep -rqsF -- "${api_key_env}" "${dirs[@]}"; then
+      referenced=true
+    fi
+    [ "${referenced}" = "true" ] || continue
     grep -q "^export ${api_key_env}=" "${AGENT_ENV_FILE}" 2>/dev/null && continue
-    apis="$(jq -r --arg n "${name}" '.mcpServers[$n].required_apis // empty | join(" ")' "${config}" 2>/dev/null || true)"
+    apis="$(jq -r --arg n "${name}" '(.mcpServers[$n].required_apis // []) | join(" ")' "${config}" 2>/dev/null || true)"
+    [ -n "${apis}" ] || continue
     # shellcheck disable=SC2086 # intentional word splitting of the API list
     if gcloud services enable ${apis} --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
       log "Enabled APIs for ${api_key_env} (referenced by plugins/skills): ${apis}"
@@ -322,48 +462,18 @@ provision_referenced_api_keys() {
 }
 provision_referenced_api_keys
 
+if [ -n "${OPERATOR_AGENT_PROJECT:-}" ]; then
+  if [[ ",${GOOGLE_MCP_SERVERS//[[:space:]]/}," == *,autocloud,* ]] || \
+    { [ -f "${AGENT_HANDOFF_DIR}/plugins/plugins.json" ] && jq -e '(.mcp_servers // []) | index("autocloud") != null' "${AGENT_HANDOFF_DIR}/plugins/plugins.json" >/dev/null 2>&1; }; then
+    printf 'export OPERATOR_AGENT_PROJECT=%q\n' "${OPERATOR_AGENT_PROJECT}" >>"${AGENT_ENV_FILE}"
+  fi
+fi
+
 # Gemini API key for the agent (host GEMINI_API_KEY=auto, passed here as GEMINI_API_KEY_REQUEST).
 # Harbor forwards the host's literal "auto" into every agent exec; the BASH_ENV profile then
 # sources AGENT_ENV_FILE, whose GEMINI_API_KEY replaces it. The key is project-level and reused
 # across trials (display name HARBOR_GEMINI_API_KEY_AUTO, restricted to the Gemini API), so it is
 # NOT recorded in /handoff/api_keys.txt and survives cleanup. Any other value is ignored here.
-GEMINI_AUTO_KEY_DISPLAY_NAME="HARBOR_GEMINI_API_KEY_AUTO"
-provision_gemini_api_key_auto() {
-  local key_name key_str
-  if ! gcloud services enable apikeys.googleapis.com generativelanguage.googleapis.com \
-    --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
-    log "ERROR: could not enable generativelanguage.googleapis.com / apikeys.googleapis.com (GEMINI_API_KEY=auto)."
-    return 1
-  fi
-  # Oldest matching key first, so concurrent trials that raced to create one converge on it.
-  key_name="$(gcloud services api-keys list --project="${PROJECT_ID}" \
-    --filter="displayName=${GEMINI_AUTO_KEY_DISPLAY_NAME}" --sort-by=createTime \
-    --format="value(name)" 2>/dev/null | head -n1 || true)"
-  if [ -z "${key_name}" ]; then
-    # Never let gcloud write to ${LOG}: the create operation result contains keyString.
-    gcloud services api-keys create --project="${PROJECT_ID}" \
-      --display-name="${GEMINI_AUTO_KEY_DISPLAY_NAME}" \
-      --api-target=service=generativelanguage.googleapis.com >/dev/null 2>&1 || true
-    key_name="$(gcloud services api-keys list --project="${PROJECT_ID}" \
-      --filter="displayName=${GEMINI_AUTO_KEY_DISPLAY_NAME}" --sort-by=createTime \
-      --format="value(name)" 2>/dev/null | head -n1 || true)"
-    [ -n "${key_name}" ] && log "Created Gemini API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (${key_name})."
-  else
-    log "Reusing Gemini API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (${key_name})."
-  fi
-  if [ -z "${key_name}" ]; then
-    log "ERROR: could not create or find API key ${GEMINI_AUTO_KEY_DISPLAY_NAME} (GEMINI_API_KEY=auto)."
-    return 1
-  fi
-  key_str="$(gcloud services api-keys get-key-string "${key_name}" \
-    --project="${PROJECT_ID}" --format="value(keyString)" 2>/dev/null || true)"
-  if [ -z "${key_str}" ]; then
-    log "ERROR: could not read the key string of ${key_name} (GEMINI_API_KEY=auto)."
-    return 1
-  fi
-  printf 'export GEMINI_API_KEY=%q\n' "${key_str}" >>"${AGENT_ENV_FILE}"
-  log "Exported GEMINI_API_KEY for the agent from ${GEMINI_AUTO_KEY_DISPLAY_NAME}."
-}
 if [ "$(printf '%s' "${GEMINI_API_KEY_REQUEST:-}" | tr '[:upper:]' '[:lower:]')" = "auto" ]; then
   provision_gemini_api_key_auto || finish 1
 fi
@@ -381,7 +491,9 @@ fi
 
 # Model inference for the agent (AGENT_GEMINI_PLATFORM_INFERENCE, derived from the host's
 # GOOGLE_GENAI_USE_ENTERPRISE / AGY_ADC_AUTH by docker-compose.yaml): the metadata sidecar adds
-# the predict-only role to the agent's token; here we enable the API it calls.
+# the predict-only role to the agent's token; here we enable the API it calls and, after task
+# provisioning finishes, verify data-plane IAM & API readiness with the agent's downscoped token.
+gemini_platform_inference=false
 case "$(printf '%s' "${AGENT_GEMINI_PLATFORM_INFERENCE:-false}" | tr '[:upper:]' '[:lower:]')" in
   true | 1 | yes | on)
     if is_disabled "${AGENT_AVAILABLE_ROLES:-}"; then
@@ -390,6 +502,7 @@ case "$(printf '%s' "${AGENT_GEMINI_PLATFORM_INFERENCE:-false}" | tr '[:upper:]'
     fi
     if gcloud services enable aiplatform.googleapis.com --project="${PROJECT_ID}" --quiet >>"${LOG}" 2>&1; then
       log "Enabled aiplatform.googleapis.com for agent model inference."
+      gemini_platform_inference=true
     else
       log "ERROR: could not enable aiplatform.googleapis.com (AGENT_GEMINI_PLATFORM_INFERENCE=true)."
       finish 1
@@ -405,6 +518,21 @@ esac
 rc=0
 if [ -f /provision/provision.sh ]; then
   bash /provision/provision.sh >>"${LOG}" 2>&1 || rc=$?
+fi
+
+if [ "${rc}" -eq 0 ] && [ "${gemini_platform_inference}" = "true" ]; then
+  if python3 /usr/local/lib/google-cloud-task/task_identity.py \
+      --wait-gemini-platform \
+      --project "${PROJECT_ID}" \
+      --location "${GOOGLE_CLOUD_LOCATION}" >>"${LOG}" 2>&1; then
+    log "Verified Gemini platform (aiplatform.googleapis.com) inference readiness."
+  else
+    log "ERROR: Gemini platform (aiplatform.googleapis.com) inference did not become ready within timeout."
+    rc=1
+  fi
+fi
+
+if [ -s "${LOG}" ]; then
   cat "${LOG}"
 fi
 

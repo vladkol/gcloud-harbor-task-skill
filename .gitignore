@@ -226,3 +226,4 @@ Desktop.ini
 # Harbor
 jobs/
 .local/
+.agents/
