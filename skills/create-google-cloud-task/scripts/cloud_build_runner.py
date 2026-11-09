@@ -487,6 +487,8 @@ def build_run_context(argv, env, extra=None):
     ctx.update(extra or {})
     return ctx
 '''
+# Declared for static type checkers; the exec() below binds the real function.
+build_run_context: Callable[..., dict[str, Any]]
 exec(_RUN_CONTEXT_SOURCE, globals())  # noqa: S102 — defines build_run_context
 CLOUDBUILD_STEP_SCRIPT = CLOUDBUILD_STEP_SCRIPT.replace(
     "__RUN_CONTEXT_SOURCE__", _RUN_CONTEXT_SOURCE.strip()
