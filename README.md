@@ -18,20 +18,22 @@ A skill and a template for building [Harbor](https://github.com/harbor-framework
 skills/create-google-cloud-task/     # the agent skill
 ├── SKILL.md                         #   entry point (workflow, checklist)
 ├── references/                      #   architecture, Google MCP, running with Harbor, SxS experiments
-├── scripts/                         #   cloud_build_runner.py (remote Cloud Build execution + multi-trial pool)
-├── template/                        #   copy this to start a new task
-└── examples/                        #   for agents: each example task as a patch against template/
-examples/                            # complete, runnable example tasks
-├── gcs-bucket/                      #   simple: gcloud provisioning + cleanup.sh
-├── cloud-run-troubleshoot/          #   complex: Terraform, packaged Python app, multiple obstacles
-├── cloud-run-deploy-hermes-ssh/     #   open-ended: agent picks the workload (Cloud Run instance), SSH-only, Gemini
-├── gke-dynamic-secret-scaleout/     #   GKE: GCS config drift + node-pool scale-out causing 50% 500s
-├── bq-partner-rls-leak/             #   BigQuery: multi-stage SQLi & RLS cover-up forensics + remediation
-├── bq-partner-rls-leak-v2/          #   BigQuery: incident forensics with compliance window constraint
-└── google-cloud-permissions-audit/  #   sandbox-boundary checks (metadata lockdown, identity tokens)
+├── scripts/
+│   ├── cloud_build_runner.py        #   remote Cloud Build execution + multi-trial pool
+│   └── materialize-examples.sh      #   materialize complete runnable tasks from template/ + examples/<task>/
+├── template/                        #   copy this to start a new task (shared infrastructure + skeleton)
+└── examples/                        #   task-specific overlays (only files changed or added over template/)
+    ├── gcs-bucket/                  #     simple: gcloud provisioning + cleanup.sh
+    ├── cloud-run-troubleshoot/      #     complex: Terraform, packaged Python app, multiple obstacles
+    ├── cloud-run-deploy-hermes-ssh/ #     open-ended: agent picks the workload (Cloud Run instance), SSH-only, Gemini
+    ├── gke-dynamic-secret-scaleout/ #     GKE: GCS config drift + node-pool scale-out causing 50% 500s
+    ├── bq-partner-rls-leak/         #     BigQuery: multi-stage SQLi & RLS cover-up forensics + remediation
+    ├── bq-partner-rls-leak-v2/      #     BigQuery: incident forensics with compliance window constraint
+    └── google-cloud-permissions-audit/ #  sandbox-boundary checks (metadata lockdown, identity tokens)
+examples/                            # gitignored working directory populated by materialize-examples.sh
 scripts/
-├── check-shared-infra.sh            # shared files identical to the template in every example?
-└── make-example-patches.sh          # regenerate skills/.../examples/*.patch from examples/ (--check: current + round-trip)
+├── check-shared-infra.sh            # overlays clean & shared files identical to template in materialized examples?
+└── sync-example-overlays.sh         # maintainer reverse sync: examples/<task>/ -> skills/.../examples/<task>/
 ```
 
 Use this skill alongside Harbor's own skills ([harbor-framework/skills](https://github.com/harbor-framework/skills/tree/main/skills)): `harbor-task-creator` for general task anatomy, and `harbor-cli` for running and inspecting jobs.
@@ -57,13 +59,16 @@ export AGY_ADC_AUTH=true
 export PODMAN_COMPOSE_WARNING_LOGS=false
 ```
 
-`AGY_ADC_AUTH=true` (or `GOOGLE_GENAI_USE_ENTERPRISE=true`) also turns on `AGENT_GEMINI_PLATFORM_INFERENCE`: Stage 1 enables `aiplatform.googleapis.com`, and the agent's token gets one extra permission, `aiplatform.endpoints.predict`. Export `AGY_ADC_AUTH` in the shell (never pass it with `--ae`; see [`running-with-harbor.md`](skills/create-google-cloud-task/references/running-with-harbor.md)). Set `AGENT_GEMINI_PLATFORM_INFERENCE` explicitly to override it.
+`AGY_ADC_AUTH=true` (or `GOOGLE_GENAI_USE_ENTERPRISE=true`, falling back to `GOOGLE_GENAI_USE_VERTEXAI=true`) also turns on `AGENT_GEMINI_PLATFORM_INFERENCE`: Stage 1 enables `aiplatform.googleapis.com`, and the agent's token gets one extra permission, `aiplatform.endpoints.predict`. Export `AGY_ADC_AUTH` in the shell (never pass it with `--ae`; see [`running-with-harbor.md`](skills/create-google-cloud-task/references/running-with-harbor.md)). Set `AGENT_GEMINI_PLATFORM_INFERENCE` explicitly to override it.
 
 ## Quick start
 
 Prerequisites: Harbor, Docker or Podman with Compose, Application Default Credentials (`gcloud auth application-default login`), and a disposable Google Cloud project.
 
 ```bash
+# Materialize complete runnable example tasks into ./examples/ (or pass specific task names)
+./skills/create-google-cloud-task/scripts/materialize-examples.sh
+
 export GOOGLE_ADC_JSON="$(cat ~/.config/gcloud/application_default_credentials.json)"
 export GOOGLE_CLOUD_PROJECT=my-sandbox-project
 export GOOGLE_CLOUD_REGION=my-region
@@ -74,7 +79,7 @@ uv run harbor run -p examples/gcs-bucket -e docker -a oracle -y
 # Antigravity CLI, authenticated with the agent's own downscoped token (ADC via the metadata sidecar)
 export AGY_ADC_AUTH=true
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
-  -a antigravity-cli -m google/gemini-4-argon-medium -y
+  -a antigravity-cli -m gemini-4-argon-medium -y
 ```
 
 Supported environments are Harbor's local Compose environments (`-e docker` and `-e podman`) and Docker in Google Cloud Build ([`scripts/cloud_build_runner.py`](skills/create-google-cloud-task/scripts/cloud_build_runner.py)). See [`running-with-harbor.md`](skills/create-google-cloud-task/references/running-with-harbor.md).
@@ -100,7 +105,7 @@ export GOOGLE_MCP_SERVERS=google-developer-knowledge          # comma-separated 
 export HARBOR_MORE_INSTRUCTIONS="Always use the retrieving-developer-knowledge skill."
 
 uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
-  -a antigravity-cli -m google/gemini-4-argon-medium -y \
+  -a antigravity-cli -m gemini-4-argon-medium -y \
   --mcp-config examples/cloud-run-troubleshoot/environment/mcp/google-developer-knowledge.json   # one per server
 ```
 
@@ -119,8 +124,10 @@ How it works, briefly (details in [`google-mcp.md`](skills/create-google-cloud-t
 
 ## Maintaining this repository
 
-- `template/` is the single source of truth for shared infrastructure. Change it there, then sync it to `examples/*`. `scripts/check-shared-infra.sh` must pass.
-- `skills/create-google-cloud-task/examples/*.patch` are **generated**: run `scripts/make-example-patches.sh` after changing a task in `examples/`. `--check` verifies they are current and that applying each patch to a fresh template copy reproduces the task exactly.
+Two scripts move example tasks in opposite directions between the skill's overlays and local runnable tasks:
+- **Forward (`materialize-examples.sh` — for users & agents):** `./skills/create-google-cloud-task/scripts/materialize-examples.sh` combines `template/` + `skills/create-google-cloud-task/examples/<task>/` into complete runnable Harbor tasks under `examples/<task>/` (gitignored except `examples/README.md`).
+- **Reverse (`sync-example-overlays.sh` — for maintainers):** after editing or adding a task in `examples/<task>/`, run `./scripts/sync-example-overlays.sh` to extract only changed and added task-specific files back into `skills/create-google-cloud-task/examples/<task>/`, and `./scripts/sync-example-overlays.sh --check` to verify overlays are clean and round-trip.
+- **Shared infrastructure (`template/`):** single source of truth. After changing it, re-materialize local examples with `./skills/create-google-cloud-task/scripts/materialize-examples.sh` and verify `./scripts/check-shared-infra.sh` passes.
 - Validate changes with oracle runs of every example in a disposable project, and confirm nothing is left behind.
 
 See [`AGENTS.md`](AGENTS.md) for the full contributor rules.

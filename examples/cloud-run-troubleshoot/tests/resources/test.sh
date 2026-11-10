@@ -321,7 +321,7 @@ if [ "${SKIP_LLM_JUDGE:-false}" = "true" ] || is_roles_disabled "${JUDGE_AVAILAB
   cp -rf /judge_workspace/. /logs/verifier/ 2>/dev/null || true
 elif [ -f /tests/rubric.md ]; then
   echo "=== [Stage 3.2] Running Antigravity SDK LLM-as-a-Judge (as unprivileged user 'judge') ==="
-  python3 - "${PROJECT_ID}" "${GOOGLE_CLOUD_LOCATION:-global}" <<'PY' || true
+  python3 - "${PROJECT_ID}" "${GOOGLE_CLOUD_LOCATION:-global}" "${JUDGE_MODEL:-gemini-4-argon}" <<'PY' || true
 import json
 import sys
 import time
@@ -330,6 +330,7 @@ import urllib.request
 
 project_id = sys.argv[1].strip()
 loc = (sys.argv[2] or "global").strip() or "global"
+model = (sys.argv[3] or "gemini-4-argon").strip().removeprefix("google/") or "gemini-4-argon"
 pending = ["global"] if loc == "global" else ["global", loc]
 deadline = time.monotonic() + 180.0
 body = json.dumps({"contents": [{"role": "user", "parts": [{"text": "ok"}]}]}).encode("utf-8")
@@ -343,7 +344,7 @@ def endpoint(target_loc: str) -> str:
         host = f"{target_loc}-aiplatform.googleapis.com"
     return (
         f"https://{host}/v1beta1/projects/{project_id}/locations/{target_loc}"
-        "/publishers/google/models/gemini-2.5-flash:countTokens"
+        f"/publishers/google/models/{model}:countTokens"
     )
 
 while pending and time.monotonic() < deadline:
@@ -369,7 +370,7 @@ while pending and time.monotonic() < deadline:
                 continue
             except urllib.error.HTTPError as exc:
                 raw = exc.read().decode("utf-8", errors="replace")
-                if target_loc != "global" and exc.code == 404 and '"NOT_FOUND"' in raw:
+                if exc.code == 404 and '"NOT_FOUND"' in raw:
                     continue
             except Exception:
                 pass

@@ -21,8 +21,8 @@ services:
       - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
       - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
       # Model inference for the agent's own token (Gemini platform (f.k.a. "Vertex AI")).
-      # Defaults to the host's GOOGLE_GENAI_USE_ENTERPRISE / AGY_ADC_AUTH; set it to override.
-      - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${GOOGLE_GENAI_USE_ENTERPRISE:-${AGY_ADC_AUTH:-false}}}
+      # Precedence: AGENT_GEMINI_PLATFORM_INFERENCE -> GOOGLE_GENAI_USE_ENTERPRISE -> GOOGLE_GENAI_USE_VERTEXAI -> AGY_ADC_AUTH -> false.
+      - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${GOOGLE_GENAI_USE_ENTERPRISE:-${GOOGLE_GENAI_USE_VERTEXAI:-${AGY_ADC_AUTH:-false}}}}
       - IDENTITY_ENDPOINT_ENABLED=${IDENTITY_ENDPOINT_ENABLED:-false}
       - INITIAL_METADATA_MODE=auto
     volumes:
@@ -46,9 +46,10 @@ services:
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION:-global}
       - ADMIN_AVAILABLE_ROLES=${ADMIN_AVAILABLE_ROLES:-inRole:roles/editor,inRole:roles/iam.securityAdmin,inRole:roles/storage.admin,inRole:roles/iap.tunnelResourceAccessor}
       - AGENT_AVAILABLE_ROLES=${AGENT_AVAILABLE_ROLES:-inRole:roles/viewer,inRole:roles/serviceusage.serviceUsageConsumer}
-      - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${GOOGLE_GENAI_USE_ENTERPRISE:-${AGY_ADC_AUTH:-false}}}
+      - AGENT_GEMINI_PLATFORM_INFERENCE=${AGENT_GEMINI_PLATFORM_INFERENCE:-${GOOGLE_GENAI_USE_ENTERPRISE:-${GOOGLE_GENAI_USE_VERTEXAI:-${AGY_ADC_AUTH:-false}}}}
       - AGY_ADC_AUTH=${AGY_ADC_AUTH:-}
       - GOOGLE_GENAI_USE_ENTERPRISE=${GOOGLE_GENAI_USE_ENTERPRISE:-}
+      - GOOGLE_GENAI_USE_VERTEXAI=${GOOGLE_GENAI_USE_VERTEXAI:-}
       - EXPECT_AGENT_METADATA_DISABLED=${EXPECT_AGENT_METADATA_DISABLED:-false}
       - GOOGLE_MCP_SERVERS=${GOOGLE_MCP_SERVERS:-}
       - OPERATOR_AGENT_PROJECT=${OPERATOR_AGENT_PROJECT:-}

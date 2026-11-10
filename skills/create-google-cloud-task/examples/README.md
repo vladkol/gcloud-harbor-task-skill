@@ -1,23 +1,37 @@
-# Example tasks as patches against `template/` (for agents)
+# Example task overlays against `template/`
 
-Each `<task>.patch` here is a unified diff that turns a copy of [`../template/`](../template) into a complete example task. Read it to see **exactly what a real task changes in the template**, and nothing else:
+Each `<task>/` folder here contains **only the task-specific files changed or added over [`../template/`](../template)**. Browse a folder directly to see every file a real task touches and nothing else:
 
-| Patch | What it demonstrates |
+| Overlay folder | What it demonstrates |
 |---|---|
-| [`gcs-bucket.patch`](gcs-bucket.patch) | Simple task: `gcloud` provisioning with `ERR` rollback, `provision/cleanup.sh` for the shutdown safety net, workspace-file + bucket-state verification |
-| [`cloud-run-troubleshoot.patch`](cloud-run-troubleshoot.patch) | Complex task: Terraform provisioning, a Python app packaged into Artifact Registry, multiple layered obstacles, `IDENTITY_ENDPOINT_ENABLED`, a weighted rubric |
-| [`google-cloud-permissions-audit.patch`](google-cloud-permissions-audit.patch) | Sandbox-boundary task: Terraform provisioning, checks that the metadata lockdown and identity-token gating hold, custom rubric |
-| [`cloud-run-deploy-hermes-ssh.patch`](cloud-run-deploy-hermes-ssh.patch) | Open-ended build task: nothing pre-provisioned, agent creates all resources (suffix-keyed `cleanup.sh` sweep), extra roles in the boundary for SSH (IAP tunnel, OS Login), verifier SSHes into a Cloud Run instance and hands the transcript to the judge |
-| [`gke-dynamic-secret-scaleout.patch`](gke-dynamic-secret-scaleout.patch) | GKE troubleshooting task: Terraform + `kubectl` provisioning, GCS config drift + node-pool scale-out without rolling update causing ~50% HTTP 500s (`PERMISSION_DENIED` on training secret), least-privilege secret access verification |
+| [`gcs-bucket/`](gcs-bucket) | Simple task: `gcloud` provisioning with `ERR` rollback, `provision/cleanup.sh` for the shutdown safety net, workspace-file + bucket-state verification (`tests/rubric.md` inherited unchanged from `template/`) |
+| [`cloud-run-troubleshoot/`](cloud-run-troubleshoot) | Complex task: Terraform provisioning, a Python app packaged into Artifact Registry, multiple layered obstacles, `IDENTITY_ENDPOINT_ENABLED`, a weighted rubric |
+| [`google-cloud-permissions-audit/`](google-cloud-permissions-audit) | Sandbox-boundary task: Terraform provisioning, checks that the metadata lockdown and identity-token gating hold, custom rubric |
+| [`cloud-run-deploy-hermes-ssh/`](cloud-run-deploy-hermes-ssh) | Open-ended build task: nothing pre-provisioned, agent creates all resources (suffix-keyed `cleanup.sh` sweep), extra roles in the boundary for SSH (IAP tunnel, OS Login), verifier SSHes into a Cloud Run instance and hands the transcript to the judge |
+| [`gke-dynamic-secret-scaleout/`](gke-dynamic-secret-scaleout) | GKE troubleshooting task: Terraform + `kubectl` provisioning, GCS config drift + node-pool scale-out without rolling update causing ~50% HTTP 500s (`PERMISSION_DENIED` on training secret), least-privilege secret access verification |
+| [`bq-partner-rls-leak/`](bq-partner-rls-leak) | BigQuery incident forensics & remediation: Cloud Run + BigQuery stored-procedure SQLi escalating Row-Level Security (`ROW ACCESS POLICY`) with anti-forensic cover-up |
+| [`bq-partner-rls-leak-v2/`](bq-partner-rls-leak-v2) | Advanced BigQuery forensics: randomized per-trial ground truth, live background traffic, compliance time-window constraint (`$INCIDENT_WINDOW_START_UTC`), and mandatory cross-source `tx_id` correlation across Cloud Run logs and BigQuery job history |
 
 Rules:
-- **Shared infrastructure never appears in a patch:** `environment/`, `tests/docker-compose.yaml`, `tests/resources/`. A task must not change it.
-- **Patches are generated** by `scripts/make-example-patches.sh` from the complete tasks in the repository's top-level `examples/` (the human-facing, runnable versions). Don't edit them by hand.
+- **Shared infrastructure never appears in an overlay:** `environment/`, `tests/docker-compose.yaml`, `tests/resources/`. Files identical to `../template/` are omitted too.
+- **Two opposite scripts manage overlays vs. runnable tasks:**
+  - **Forward (`template/` + overlay -> runnable task, for users & agents):** [`../scripts/materialize-examples.sh`](../scripts/materialize-examples.sh) copies `../template/` and overlays `<task>/` onto it to produce a complete Harbor task.
+  - **Reverse (`examples/<task>/` - `template/` -> overlay, for repo maintainers):** `scripts/sync-example-overlays.sh` at the repository root extracts only changed/added files from `examples/<task>/` back into `<task>/` (`--check` verifies invariants and round-tripping).
 
-To materialize one (from this skill's directory):
+To materialize complete, runnable Harbor tasks, run [`../scripts/materialize-examples.sh`](../scripts/materialize-examples.sh):
 
 ```bash
-cp -R template /path/to/<task>
-patch -p1 -d /path/to/<task> < examples/<task>.patch
-chmod +x /path/to/<task>/provision/*.sh /path/to/<task>/tests/verify.sh /path/to/<task>/solution/solve.sh
+# Materialize all examples (defaults to <repo-root>/examples when in this repo, or ./examples standalone)
+./skills/create-google-cloud-task/scripts/materialize-examples.sh
+
+# Or materialize a single task to a custom directory
+./skills/create-google-cloud-task/scripts/materialize-examples.sh -o /path/to/tasks gcs-bucket
+```
+
+That is equivalent to copying `template/` and overlaying `<task>/` onto it (note the trailing `/.` so `cp` merges into the existing target directory rather than nesting `<task>/<task>`):
+
+```bash
+mkdir -p examples/gcs-bucket
+cp -rf skills/create-google-cloud-task/template/. examples/gcs-bucket/
+cp -rf skills/create-google-cloud-task/examples/gcs-bucket/. examples/gcs-bucket/
 ```

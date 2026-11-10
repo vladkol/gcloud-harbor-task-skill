@@ -43,8 +43,8 @@ RUN useradd -m -u 1001 -s /bin/bash judge \
 
 # Install uv and pre-install google-antigravity SDK in /opt/judge-venv so
 # Stage 3.2 (LLM-as-a-Judge) starts immediately without network install delay.
-RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh \
-    && uv venv /opt/judge-venv --python python3 \
+COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /uvx /usr/local/bin/
+RUN uv venv /opt/judge-venv --python python3 \
     && uv pip install --python /opt/judge-venv/bin/python \
         "google-antigravity>=0.1.22" \
         "pydantic>=2.0" \

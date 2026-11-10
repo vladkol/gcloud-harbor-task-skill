@@ -31,7 +31,7 @@ run_cleanup() {
 
   log "Environment stopping before verification; running shutdown cleanup..."
 
-  if [ ! -f /handoff/.provision_done ] && [ ! -d /handoff/tfstate ]; then
+  if [ ! -f /handoff/provision_env.sh ] && [ ! -d /handoff/tfstate ]; then
     log "Nothing was provisioned; done."
     exit 0
   fi

@@ -180,6 +180,32 @@ provision_gemini_api_key_auto() {
   log "Exported GEMINI_API_KEY for the agent from ${GEMINI_AUTO_KEY_DISPLAY_NAME}."
 }
 
+# Pair inference auth switches for the agent's BASH_ENV (`AGENT_ENV_FILE`).
+# Precedence: GOOGLE_GENAI_USE_ENTERPRISE -> GOOGLE_GENAI_USE_VERTEXAI -> AGY_ADC_AUTH.
+# Only truthy values are exported (`agy` documents disable as *unset*, so `false` must not be exported).
+export_agent_inference_auth_env() {
+  local raw="" from_vertexai=false
+  if [ -n "${GOOGLE_GENAI_USE_ENTERPRISE:-}" ]; then
+    raw="${GOOGLE_GENAI_USE_ENTERPRISE}"
+  elif [ -n "${GOOGLE_GENAI_USE_VERTEXAI:-}" ]; then
+    raw="${GOOGLE_GENAI_USE_VERTEXAI}"
+    from_vertexai=true
+  elif [ -n "${AGY_ADC_AUTH:-}" ]; then
+    raw="${AGY_ADC_AUTH}"
+  fi
+  case "$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]')" in
+    true | 1 | yes | on)
+      AGY_ADC_AUTH="true"
+      GOOGLE_GENAI_USE_ENTERPRISE="true"
+      printf 'export AGY_ADC_AUTH=%q\n' "true" >>"${AGENT_ENV_FILE}"
+      printf 'export GOOGLE_GENAI_USE_ENTERPRISE=%q\n' "true" >>"${AGENT_ENV_FILE}"
+      if [ "${from_vertexai}" = "true" ]; then
+        printf 'export GOOGLE_GENAI_USE_VERTEXAI=%q\n' "true" >>"${AGENT_ENV_FILE}"
+      fi
+      ;;
+  esac
+}
+
 if [ "${PROVISION_FUNCTIONS_ONLY:-0}" = "1" ]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -479,20 +505,13 @@ if [ "$(printf '%s' "${GEMINI_API_KEY_REQUEST:-}" | tr '[:upper:]' '[:lower:]')"
 fi
 unset GEMINI_API_KEY_REQUEST
 
-if [ -n "${GOOGLE_GENAI_USE_ENTERPRISE:-}" ]; then
-  AGY_ADC_AUTH="${GOOGLE_GENAI_USE_ENTERPRISE}"
-elif [ -n "${AGY_ADC_AUTH:-}" ]; then
-  GOOGLE_GENAI_USE_ENTERPRISE="${AGY_ADC_AUTH}"
-fi
-if [ -n "${AGY_ADC_AUTH:-}" ]; then
-  printf 'export AGY_ADC_AUTH=%q\n' "${AGY_ADC_AUTH}" >>"${AGENT_ENV_FILE}"
-  printf 'export GOOGLE_GENAI_USE_ENTERPRISE=%q\n' "${GOOGLE_GENAI_USE_ENTERPRISE}" >>"${AGENT_ENV_FILE}"
-fi
+export_agent_inference_auth_env
 
 # Model inference for the agent (AGENT_GEMINI_PLATFORM_INFERENCE, derived from the host's
-# GOOGLE_GENAI_USE_ENTERPRISE / AGY_ADC_AUTH by docker-compose.yaml): the metadata sidecar adds
-# the predict-only role to the agent's token; here we enable the API it calls and, after task
-# provisioning finishes, verify data-plane IAM & API readiness with the agent's downscoped token.
+# GOOGLE_GENAI_USE_ENTERPRISE / GOOGLE_GENAI_USE_VERTEXAI / AGY_ADC_AUTH by docker-compose.yaml):
+# the metadata sidecar adds the predict-only role to the agent's token; here we enable the API
+# it calls and, after task provisioning finishes, verify data-plane IAM & API readiness with the
+# agent's downscoped token.
 gemini_platform_inference=false
 case "$(printf '%s' "${AGENT_GEMINI_PLATFORM_INFERENCE:-false}" | tr '[:upper:]' '[:lower:]')" in
   true | 1 | yes | on)

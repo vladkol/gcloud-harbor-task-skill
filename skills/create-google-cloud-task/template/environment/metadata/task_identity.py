@@ -73,6 +73,14 @@ RUNNER_REQUIRED_PERMISSIONS = (
     "storage.buckets.create",
     "aiplatform.endpoints.predict",
 )
+RUNNER_BOOTSTRAP_APIS = (
+    "serviceusage.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    "iam.googleapis.com",
+    "iamcredentials.googleapis.com",
+    "sts.googleapis.com",
+    "apikeys.googleapis.com",
+)
 TOKEN_CREATOR_ROLE = "roles/iam.serviceAccountTokenCreator"
 # Default audience for identity tokens requested without one (gcloud's OAuth client ID,
 # the audience `gcloud auth print-identity-token` tokens carry for user credentials).
@@ -81,7 +89,7 @@ PROPAGATION_TIMEOUT_SECONDS = 300
 IMPERSONATED_REUSE_MIN_TTL_SECONDS = 3000.0
 IMPERSONATED_REFRESH_RETRY_BUDGET_SECONDS = 60.0
 IMPERSONATED_FALLBACK_MIN_TTL_SECONDS = 300.0
-DEFAULT_GEMINI_PROBE_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_PROBE_MODEL = "gemini-4-argon"
 GEMINI_READINESS_TIMEOUT_SECONDS = 180.0
 GEMINI_READINESS_POLL_SECONDS = 5.0
 METADATA_SIDE_TOKEN_URL = (
@@ -249,17 +257,27 @@ def runner_email(setting: str, project_id: str) -> str:
     return value
 
 
+def _is_service_disabled(status: int, payload: dict) -> bool:
+    if status != 403:
+        return False
+    raw = json.dumps(payload).lower()
+    return "service_disabled" in raw or "has not been used in project" in raw
+
+
 def _api(
     method: str,
     url: str,
     token: str,
     body: dict | None = None,
     project_id: str = "",
+    *,
+    retry_service_disabled: bool = False,
 ) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     last_status = 500
     last_payload: dict = {}
-    for attempt in range(6):
+    max_attempts = 12 if retry_service_disabled else 6
+    for attempt in range(max_attempts):
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Authorization", f"Bearer {token}")
         if project_id and "oauth2.googleapis.com" not in url:
@@ -277,17 +295,87 @@ def _api(
             except ValueError:
                 last_payload = {"error": {"message": raw[:500]}}
             last_status = exc.code
-            if last_status in (429, 500, 502, 503, 504) and attempt < 5:
+            if last_status in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
                 time.sleep(min(30, 2**attempt))
+                continue
+            if (
+                retry_service_disabled
+                and _is_service_disabled(last_status, last_payload)
+                and attempt < max_attempts - 1
+            ):
+                time.sleep(5)
                 continue
             return last_status, last_payload
         except urllib.error.URLError as exc:
             last_payload = {"error": {"message": str(exc)}}
-            if attempt < 5:
+            if attempt < max_attempts - 1:
                 time.sleep(min(30, 2**attempt))
                 continue
             return last_status, last_payload
     return last_status, last_payload
+
+
+def _wait_serviceusage_op(token: str, op: dict, project_id: str = "") -> None:
+    op_name = str(op.get("name") or "").lstrip("/")
+    if op.get("done") or not op_name or op_name == "operations/noop.DONE_OPERATION":
+        if "error" in op:
+            raise RuntimeError(
+                f"Service Usage operation {op_name} failed: {op['error']}"
+            )
+        return
+    url = f"https://serviceusage.googleapis.com/v1/{op_name}"
+    deadline = time.monotonic() + PROPAGATION_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        status, data = _api("GET", url, token, project_id=project_id)
+        if status == 200 and data.get("done"):
+            if "error" in data:
+                raise RuntimeError(
+                    f"Service Usage operation {op_name} failed: {data['error']}"
+                )
+            return
+    raise RuntimeError(f"Service Usage operation {op_name} timed out")
+
+
+def _ensure_bootstrap_apis(token: str, project_id: str) -> None:
+    """Enable core IAM/STS/CRM/ServiceUsage APIs required on cold projects."""
+    su = f"https://serviceusage.googleapis.com/v1/projects/{project_id}/services"
+    status, data = _api(
+        "POST",
+        f"{su}:batchEnable",
+        token,
+        {"serviceIds": list(RUNNER_BOOTSTRAP_APIS)},
+        project_id=project_id,
+    )
+    if _is_service_disabled(status, data):
+        # If serviceusage.googleapis.com itself is disabled on `project_id`, sending
+        # X-Goog-User-Project: <project_id> is rejected; enable serviceusage first without it.
+        su_status, su_op = _api(
+            "POST",
+            f"{su}/serviceusage.googleapis.com:enable",
+            token,
+            {},
+            project_id="",
+        )
+        if su_status != 200:
+            raise RuntimeError(
+                f"enabling serviceusage.googleapis.com on {project_id} failed ({su_status}): {su_op}"
+            )
+        _wait_serviceusage_op(token, su_op, project_id="")
+        status, data = _api(
+            "POST",
+            f"{su}:batchEnable",
+            token,
+            {"serviceIds": list(RUNNER_BOOTSTRAP_APIS)},
+            project_id=project_id,
+            retry_service_disabled=True,
+        )
+    if status != 200:
+        raise RuntimeError(
+            f"enabling bootstrap APIs on {project_id} failed ({status}): {data}"
+        )
+    _wait_serviceusage_op(token, data, project_id=project_id)
+    _log(f"enabled bootstrap APIs on {project_id}: {', '.join(RUNNER_BOOTSTRAP_APIS)}")
 
 
 def host_member(
@@ -352,6 +440,7 @@ def _ensure_policy(
             token,
             {"options": {"requestedPolicyVersion": 3}},
             project_id=project_id,
+            retry_service_disabled=True,
         )
         if status != 200:
             raise RuntimeError(f"getIamPolicy on {what} failed ({status}): {policy}")
@@ -359,7 +448,12 @@ def _ensure_policy(
             return False
         policy["version"] = 3
         status, result = _api(
-            "POST", set_url, token, {"policy": policy}, project_id=project_id
+            "POST",
+            set_url,
+            token,
+            {"policy": policy},
+            project_id=project_id,
+            retry_service_disabled=True,
         )
         if status == 200:
             _log(f"granted {', '.join(roles)} to {member} on {what}")
@@ -389,11 +483,17 @@ def ensure_runner(
 
     if not host_creds.valid or not host_creds.token:
         host_creds.refresh(Request())
-    token = host_creds.token
+    token = str(host_creds.token or "")
     iam = "https://iam.googleapis.com/v1"
     sa_url = f"{iam}/projects/{project_id}/serviceAccounts/{email}"
 
     status, data = _api("GET", sa_url, token, project_id=project_id)
+    if status == 404 or _is_service_disabled(status, data):
+        _ensure_bootstrap_apis(token, project_id)
+        if status != 404:
+            status, data = _api(
+                "GET", sa_url, token, project_id=project_id, retry_service_disabled=True
+            )
     if status == 404:
         status, data = _api(
             "POST",
@@ -407,13 +507,23 @@ def ensure_runner(
                 },
             },
             project_id=project_id,
+            retry_service_disabled=True,
         )
         if status not in (200, 409):
             raise RuntimeError(f"creating {email} failed ({status}): {data}")
         _log(f"created service account {email}")
         # A new account is not immediately visible to setIamPolicy.
         for _ in range(30):
-            if _api("GET", sa_url, token, project_id=project_id)[0] == 200:
+            if (
+                _api(
+                    "GET",
+                    sa_url,
+                    token,
+                    project_id=project_id,
+                    retry_service_disabled=True,
+                )[0]
+                == 200
+            ):
                 break
             time.sleep(2)
     elif status != 200:
@@ -657,7 +767,11 @@ def id_token(runner_creds: impersonated_credentials.Credentials, audience: str) 
 
 
 def trial_credentials(
-    adc_json: str, project_id: str, runner_setting: str, bootstrap: bool = False
+    adc_json: str,
+    project_id: str,
+    runner_setting: str,
+    bootstrap: bool = False,
+    wait: bool = True,
 ) -> tuple[google.auth.credentials.Credentials, dict, str]:
     """Return (credentials to downscope, host ADC info, runner email or '').
 
@@ -674,7 +788,7 @@ def trial_credentials(
     project_changed = False
     if bootstrap and effective_setting == "auto":
         project_changed = ensure_runner(host_creds, info, project_id, email)
-    creds = impersonate(host_creds, email)
+    creds = impersonate(host_creds, email, wait=wait)
     if project_changed:
         wait_for_project_permissions(creds, project_id, email)
     return creds, info, email
@@ -801,14 +915,10 @@ def wait_for_gemini_platform_readiness(
                     url, token, project_id
                 )
                 # HTTP 200 proves both API activation and `aiplatform.endpoints.predict` are live.
-                # On non-global regions where the probe model is not hosted, `aiplatform.googleapis.com`
-                # returns 404 NOT_FOUND only *after* API activation and IAM authorization succeed
-                # (unpropagated IAM returns `403 PERMISSION_DENIED ... (or it may not exist)`).
-                if http_code == 200 or (
-                    target_loc != "global"
-                    and http_code == 404
-                    and rpc_status == "NOT_FOUND"
-                ):
+                # When a probe model is not hosted in `target_loc` or not allowlisted on the
+                # project, `aiplatform.googleapis.com` returns 404 NOT_FOUND only *after* API
+                # activation and IAM authorization succeed (unpropagated IAM returns 403).
+                if http_code == 200 or (http_code == 404 and rpc_status == "NOT_FOUND"):
                     continue
                 last_diag = (
                     f"location={target_loc} http={http_code} status={rpc_status or 'UNKNOWN'}"

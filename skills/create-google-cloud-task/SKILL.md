@@ -5,7 +5,7 @@ description: Create, scaffold, port, or customize a Google Cloud evaluation task
 
 # Create a Google Cloud task for Harbor
 
-This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks that run an agent against a **real Google Cloud project** without ever giving the agent raw credentials. Start from [`template/`](./template). To see what real tasks change, read the patches in [`examples/`](./examples): each `<task>.patch` is a unified diff to apply to a copy of `template/`, and contains only task-specific files. The complete, runnable versions are in the repository's top-level `examples/` folder.
+This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks that run an agent against a **real Google Cloud project** without ever giving the agent raw credentials. Start from [`template/`](./template). To see what real tasks change, inspect [`examples/<task>/`](./examples): each folder contains **only the task-specific files changed or added over `template/`** (no shared infrastructure or unchanged skeleton files). To materialize complete, runnable Harbor tasks from `template/` + `examples/<task>/`, run [`scripts/materialize-examples.sh`](./scripts/materialize-examples.sh) (`./skills/create-google-cloud-task/scripts/materialize-examples.sh` from the repository root, or `./scripts/materialize-examples.sh -o <output-dir> [<task> ...]` from this skill directory).
 
 **Related Harbor skills** (from [harbor-framework/skills](https://github.com/harbor-framework/skills)). Use them for everything that is not Google Cloud specific:
 - `harbor-task-creator`: general task anatomy (`task.toml`, `instruction.md`, tests, reward files, solutions).
@@ -16,6 +16,7 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
 - [`references/google-mcp.md`](./references/google-mcp.md): Google remote MCP servers via the `google-mcp-proxy`, and how to turn them on.
 - [`references/running-with-harbor.md`](./references/running-with-harbor.md): prerequisites, environment variables, `docker`/`podman`, running in Google Cloud Build, troubleshooting.
 - [`references/running-sxs-experiments.md`](./references/running-sxs-experiments.md): running side-by-side (SxS) evaluations across permutations of skills (`--skill`), MCP servers (`--mcp-config`), plugins (`HARBOR_PLUGINS_DIR` / `--plugin`), extra instructions (`HARBOR_MORE_INSTRUCTIONS`), and custom agent binaries (`--ak binary_path=...`).
+- [`scripts/materialize-examples.sh`](./scripts/materialize-examples.sh): materializes complete runnable example tasks (`template/` + `examples/<task>/` overlay) into `<repo-root>/examples/<task>` (or `-o <dir>`).
 - [`scripts/cloud_build_runner.py`](./scripts/cloud_build_runner.py): zero-dependency CLI script to bootstrap a Harbor worker project and run single or multi-trial Harbor tasks in Google Cloud Build across a pool of disposable sandbox projects.
 
 ## Architecture in one screen
@@ -53,7 +54,7 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
      - For **narrow resource tasks** that do not include `roles/editor` (such as `gcs-bucket`), always include `inRole:roles/serviceusage.serviceUsageConsumer` alongside `inRole:roles/viewer` and the service role so commands passing `--billing-project` or `X-Goog-User-Project` do not fail with `USER_PROJECT_DENIED`.
    - Set `IDENTITY_ENDPOINT_ENABLED = "true"` (in `[environment.env]` **and** `[verifier.env]`) only if the agent or verifier must call authenticated Cloud Run / Cloud Functions URLs.
    - Keep `skills_dir = "/etc/google-cloud-task/skills"` in `[environment]`, and keep `GOOGLE_MCP_SERVERS = "${GOOGLE_MCP_SERVERS:-}"`, `HARBOR_PLUGINS_DIR = "${HARBOR_PLUGINS_DIR:-../provision}"`, `HARBOR_RUN_CONTEXT = "${HARBOR_RUN_CONTEXT:-}"`, and `HARBOR_MORE_INSTRUCTIONS = "${HARBOR_MORE_INSTRUCTIONS:-}"` in `[environment.env]`. Never hard-code values that should come from the shell: `[environment.env]` overrides the shell, and `${VAR:-default}` is how to keep them switchable.
-   - Keep `AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"` (empty, so it follows the host's `GOOGLE_GENAI_USE_ENTERPRISE` / `AGY_ADC_AUTH`). Don't add an inference role to `AGENT_AVAILABLE_ROLES` yourself: the switch adds the predict-only role when the agent's model runs on the project. Hard-code `"true"` only if the task's own goal needs Gemini.
+   - Keep `AGENT_GEMINI_PLATFORM_INFERENCE = "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"` (empty, so it follows the host's `GOOGLE_GENAI_USE_ENTERPRISE`, falling back to `GOOGLE_GENAI_USE_VERTEXAI`, then `AGY_ADC_AUTH`). Don't add an inference role to `AGENT_AVAILABLE_ROLES` yourself: the switch adds the predict-only role when the agent's model runs on the project. Hard-code `"true"` only if the task's own goal needs Gemini.
    - Set the timeouts.
 3. **`provision/provision.sh`** (Stage 1, admin roles):
    - **Variables provided:** `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION`, `RESOURCE_SUFFIX` (use it in every resource name), `RESOURCES_FILE`, `AGENT_ENV_FILE`, `TF_STATE_DIR`, `TF_PLUGIN_DIR`.
@@ -83,7 +84,7 @@ This skill builds [Harbor](https://github.com/harbor-framework/harbor) tasks tha
    To run with Antigravity CLI and Gemini platform (f.k.a. "Vertex AI") (authenticated with the agent's own downscoped token via the metadata sidecar), **export** `AGY_ADC_AUTH=true` in the shell (never pass it with `--ae`, see `references/running-with-harbor.md`), which also turns on `AGENT_GEMINI_PLATFORM_INFERENCE`:
    ```bash
    export AGY_ADC_AUTH=true
-   uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
+   uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m gemini-4-argon-medium -y
    ```
 8. **Optional: agent plugins, skills & Google remote MCP servers.** All are off by default and chosen per run:
    ```bash

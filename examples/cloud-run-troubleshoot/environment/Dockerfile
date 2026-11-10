@@ -14,6 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -f /root/.config/gcloud/gce \
     && mkdir -p /etc/google-cloud-task/skills
 
+COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /uvx /usr/local/bin/
+
 # Install Terraform and pre-cache the hashicorp/google provider in /opt/terraform-plugins
 # so `provision/provision.sh` can run `terraform init -plugin-dir=/opt/terraform-plugins` offline in <1s.
 COPY scripts/terraform-preload.tf /tmp/tf-preload/versions.tf

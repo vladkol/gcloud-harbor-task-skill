@@ -261,7 +261,10 @@ class ScopedCredentialSet:
                 or (expiry - now).total_seconds() < REFRESH_MARGIN_SECONDS
             )
             if needs_refresh:
-                self._creds.refresh(self._request)
+                task_identity._retry_transient_impersonation_call(
+                    lambda: self._creds.refresh(self._request),
+                    label="sts-downscoped-token",
+                )
                 now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)  # noqa: UP017
                 expiry = self._creds.expiry
 

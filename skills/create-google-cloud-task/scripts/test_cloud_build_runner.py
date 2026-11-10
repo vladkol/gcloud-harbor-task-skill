@@ -352,6 +352,58 @@ class DotenvAndResolutionTests(unittest.TestCase):
                 {"AGY_ADC_AUTH": "false"},
                 ("false", "false"),
             ),
+            (
+                "GOOGLE_GENAI_USE_ENTERPRISE=true beats GOOGLE_GENAI_USE_VERTEXAI=false",
+                ["-a", "antigravity-cli"],
+                {
+                    "GOOGLE_GENAI_USE_ENTERPRISE": "true",
+                    "GOOGLE_GENAI_USE_VERTEXAI": "false",
+                },
+                ("true", "true"),
+            ),
+            (
+                "GOOGLE_GENAI_USE_ENTERPRISE=false beats GOOGLE_GENAI_USE_VERTEXAI=true",
+                ["-a", "antigravity-cli"],
+                {
+                    "GOOGLE_GENAI_USE_ENTERPRISE": "false",
+                    "GOOGLE_GENAI_USE_VERTEXAI": "true",
+                },
+                ("false", "false"),
+            ),
+            (
+                "GOOGLE_GENAI_USE_VERTEXAI=true used when GOOGLE_GENAI_USE_ENTERPRISE unset",
+                ["-a", "antigravity-cli"],
+                {
+                    "GOOGLE_GENAI_USE_VERTEXAI": "true",
+                    "AGY_ADC_AUTH": "false",
+                    "GEMINI_API_KEY": "k",
+                },
+                ("true", "true"),
+            ),
+            (
+                "GOOGLE_GENAI_USE_VERTEXAI=false used when GOOGLE_GENAI_USE_ENTERPRISE unset",
+                ["-a", "antigravity-cli"],
+                {"GOOGLE_GENAI_USE_VERTEXAI": "false"},
+                ("false", "false"),
+            ),
+            (
+                "GOOGLE_GENAI_USE_VERTEXAI=true on gemini-cli when ENTERPRISE unset",
+                ["-a", "gemini-cli"],
+                {"GOOGLE_GENAI_USE_VERTEXAI": "1"},
+                ("true", "true"),
+            ),
+            (
+                "vertex_ai/ model prefix selects Gemini platform ADC",
+                ["-a", "antigravity-cli", "-m", "vertex_ai/gemini-4-argon-medium"],
+                {"AGY_ADC_AUTH": "false"},
+                ("true", "true"),
+            ),
+            (
+                "gemini/ model prefix selects Gemini API mode",
+                ["-a", "antigravity-cli", "-m", "gemini/gemini-4-argon-medium"],
+                {"AGY_ADC_AUTH": "true", "GEMINI_API_KEY": "k"},
+                ("false", "false"),
+            ),
         ]
         for name, harbor_args, env_map, expected in cases:
             with self.subTest(name):
@@ -361,6 +413,118 @@ class DotenvAndResolutionTests(unittest.TestCase):
                 self.assertEqual(
                     cbr.resolve_agy_adc_auth(harbor_args, env_map), expected[0]
                 )
+
+    def test_normalize_harbor_model_args(self) -> None:
+        ok_cases = [
+            (
+                "antigravity-cli default model has no google/ prefix",
+                ["-a", "antigravity-cli"],
+                {},
+                ["-a", "antigravity-cli", "-m", "gemini-4-argon-medium"],
+                None,
+            ),
+            (
+                "antigravity-sdk default model and reasoning_effort",
+                ["-a", "antigravity-sdk"],
+                {},
+                [
+                    "-a",
+                    "antigravity-sdk",
+                    "-m",
+                    "gemini-4-argon",
+                    "--ak",
+                    "reasoning_effort=medium",
+                ],
+                None,
+            ),
+            (
+                "antigravity-cli strips vertex_ai/ prefix for Harbor",
+                ["-a", "antigravity-cli", "-m", "vertex_ai/gemini-4-argon-medium"],
+                {"GEMINI_API_KEY": "ambient-ignored"},
+                ["-a", "antigravity-cli", "-m", "gemini-4-argon-medium"],
+                "vertex_ai",
+            ),
+            (
+                "antigravity-cli strips --model=vertex_ai/ form",
+                ["-a", "antigravity-cli", "--model=vertex_ai/gemini-4-argon-high"],
+                {},
+                ["-a", "antigravity-cli", "--model=gemini-4-argon-high"],
+                "vertex_ai",
+            ),
+            (
+                "gemini-cli preserves vertex_ai/ prefix",
+                ["-a", "gemini-cli", "-m", "vertex_ai/gemini-2.5-pro"],
+                {},
+                ["-a", "gemini-cli", "-m", "vertex_ai/gemini-2.5-pro"],
+                "vertex_ai",
+            ),
+            (
+                "antigravity-cli preserves gemini/ prefix when key provided",
+                ["-a", "antigravity-cli", "-m", "gemini/gemini-4-argon-medium"],
+                {"GEMINI_API_KEY": "auto"},
+                ["-a", "antigravity-cli", "-m", "gemini/gemini-4-argon-medium"],
+                "gemini",
+            ),
+            (
+                "google/ prefix allowed only when --skip-model-parsing passed",
+                [
+                    "-a",
+                    "antigravity-cli",
+                    "-m",
+                    "google/gemini-4-argon-medium",
+                    "--skip-model-parsing",
+                ],
+                {},
+                [
+                    "-a",
+                    "antigravity-cli",
+                    "-m",
+                    "google/gemini-4-argon-medium",
+                    "--skip-model-parsing",
+                ],
+                None,
+            ),
+        ]
+        for name, raw_args, env_map, expected_args, expected_provider in ok_cases:
+            with self.subTest(name):
+                actual_args, provider = cbr.normalize_harbor_model_args(
+                    raw_args, env_map
+                )
+                self.assertEqual(actual_args, expected_args)
+                self.assertEqual(provider, expected_provider)
+
+        err_cases = [
+            (
+                "google/ prefix rejected with actionable error",
+                ["-a", "antigravity-cli", "-m", "google/gemini-4-argon-medium"],
+                {},
+                "google/",
+            ),
+            (
+                "gemini/ prefix without API key rejected",
+                ["-a", "antigravity-cli", "-m", "gemini/gemini-4-argon-medium"],
+                {},
+                "GEMINI_API_KEY",
+            ),
+            (
+                "vertex_ai/ prefix conflicts with explicit --ae GEMINI_API_KEY",
+                [
+                    "-a",
+                    "antigravity-cli",
+                    "-m",
+                    "vertex_ai/gemini-4-argon-medium",
+                    "--ae",
+                    "GEMINI_API_KEY=secret",
+                ],
+                {},
+                "GEMINI_API_KEY",
+            ),
+        ]
+        for name, raw_args, env_map, expected_substr in err_cases:
+            with self.subTest(name):
+                with self.assertRaises(cbr.ConfigError) as ctx:
+                    cbr.normalize_harbor_model_args(raw_args, env_map)
+                self.assertIn(expected_substr, str(ctx.exception))
 
     def test_cloud_build_console_url(self) -> None:
         cases = [
@@ -1326,6 +1490,7 @@ class SchedulerAndAssemblyTests(unittest.TestCase):
                     self.assertTrue(suffix.isalnum())
 
     def test_embedded_scripts_syntax(self) -> None:
+        import re
         import subprocess
 
         # Embedded Cloud Build bash entrypoint must pass bash -n
@@ -1364,6 +1529,26 @@ class SchedulerAndAssemblyTests(unittest.TestCase):
         # Must exempt per-trial bridges from Cloud Build's host PREROUTING 169.254.169.254 DNAT
         self.assertIn(
             '-t nat -I PREROUTING 1 ! -i "\'"${CB_BR_NAME}"\'" -d 169.254.169.254/32 -j ACCEPT',
+            cbr.CLOUDBUILD_STEP_SCRIPT,
+        )
+        # google-cloud-cli:slim omits /usr/bin/python3 out of the box:
+        # 1. apt-get install python3 must precede the first python3 invocation in the step script.
+        apt_idx = cbr.CLOUDBUILD_STEP_SCRIPT.index("apt-get install")
+        first_py_idx = re.search(
+            r"\bpython3\b",
+            cbr.CLOUDBUILD_STEP_SCRIPT[apt_idx + len("apt-get install") :],
+        )
+        self.assertIsNotNone(first_py_idx)
+        pre_apt = cbr.CLOUDBUILD_STEP_SCRIPT[:apt_idx]
+        self.assertIsNone(
+            re.search(r"\bpython3\b", pre_apt),
+            msg="CLOUDBUILD_STEP_SCRIPT invokes python3 before apt-get install python3",
+        )
+        # 2. cb-adc-relay runs a fresh google-cloud-cli:slim container and must enter the step
+        #    container's mount namespace (`nsenter -t 1 -m -- /usr/bin/python3`) rather than
+        #    assuming python3 exists inside the fresh slim image.
+        self.assertIn(
+            "nsenter -t 1 -m -- /usr/bin/python3 -c",
             cbr.CLOUDBUILD_STEP_SCRIPT,
         )
 

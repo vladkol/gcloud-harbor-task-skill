@@ -8,7 +8,7 @@ Give the agent Google's remote MCP servers (Developer Knowledge, Cloud Run, Clou
 # ON (both are required):
 export GOOGLE_MCP_SERVERS=google-developer-knowledge            # comma-separated <name>s
 export AGY_ADC_AUTH=true                                         # the agent (see running-with-harbor.md)
-uv run harbor run -p <task> -e docker -a antigravity-cli -m google/gemini-4-argon-medium \
+uv run harbor run -p <task> -e docker -a antigravity-cli -m gemini-4-argon-medium \
   --mcp-config <task>/environment/mcp/google-developer-knowledge.json   # repeat per server
 
 # OFF: omit both. Agents get no MCP servers and the proxy refuses everything.
@@ -121,7 +121,7 @@ Tasks can run in any combination of plugins, skills and MCP servers (see [`runni
 ## Adding a server
 
 1. Create `environment/mcp/<name>.json` in the template, using the structure above. Set `url` from `httpUrl` with the exact proxy prefix, and set `credentials: "agent"` (for IAM-authorized Google Cloud MCP servers) or `credentials: "api_key"` with `api_key_env` (for API-key-authenticated public servers).
-2. Sync the template's `environment/` to every task (`scripts/check-shared-infra.sh` must pass).
+2. Re-materialize any local example tasks with `./skills/create-google-cloud-task/scripts/materialize-examples.sh` (`scripts/check-shared-infra.sh` must pass).
 3. For `agent` servers, add the `required_roles` (`inRole:roles/mcp.toolUser`, `inRole:roles/serviceusage.serviceUsageConsumer`, and the product role) to the task's `AGENT_AVAILABLE_ROLES`.
 4. Verify with a run that uses the server: check `agent/trajectory.json` for MCP tool calls, and confirm the trial files contain no `ya29.` strings.
 

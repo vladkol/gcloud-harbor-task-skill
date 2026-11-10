@@ -227,3 +227,5 @@ Desktop.ini
 jobs/
 .local/
 .agents/
+/examples/*
+!/examples/README.md

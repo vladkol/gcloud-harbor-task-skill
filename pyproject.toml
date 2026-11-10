@@ -71,7 +71,7 @@ exclude = [
 # Example tasks' own provision/ code: self-contained stdlib scripts with loosely typed JSON
 # handling. Report findings as warnings instead of failing the check.
 [[tool.ty.overrides]]
-include = ["examples/**"]
+include = ["examples/**", "skills/create-google-cloud-task/examples/**"]
 
 [tool.ty.overrides.rules]
 unresolved-attribute = "warn"

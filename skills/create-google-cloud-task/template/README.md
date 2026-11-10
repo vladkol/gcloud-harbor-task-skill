@@ -116,5 +116,5 @@ uv run harbor run -p <tasks-dir>/<task-name> -e docker --force-build -a oracle -
 
 # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
 export AGY_ADC_AUTH=true
-uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
+uv run harbor run -p <tasks-dir>/<task-name> -e docker -a antigravity-cli -m gemini-4-argon-medium -y
 ```

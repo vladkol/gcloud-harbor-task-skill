@@ -57,5 +57,5 @@ uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a oracle -y
 
 # Run with Antigravity CLI (ADC through the metadata sidecar; export AGY_ADC_AUTH, don't pass it with --ae)
 export AGY_ADC_AUTH=true
-uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a antigravity-cli -m google/gemini-4-argon-medium -y
+uv run harbor run -p examples/cloud-run-troubleshoot -e docker -a antigravity-cli -m gemini-4-argon-medium -y
 ```

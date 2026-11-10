@@ -165,6 +165,7 @@ def test_fetch_metadata_token_rejects_empty_token(ti_mod, monkeypatch, bad_paylo
 
 
 def test_wait_for_gemini_platform_readiness_immediate_warm_success(ti_mod, monkeypatch):
+    assert ti_mod.DEFAULT_GEMINI_PROBE_MODEL == "gemini-4-argon"
     sleeps: list[float] = []
     calls: list[str] = []
 
@@ -186,7 +187,82 @@ def test_wait_for_gemini_platform_readiness_immediate_warm_success(ti_mod, monke
         sleep_fn=sleeps.append,
     )
     assert len(calls) == 1
+    assert calls[0].endswith("/publishers/google/models/gemini-4-argon:countTokens")
     assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("location", "probe_payload", "should_pass"),
+    [
+        pytest.param(
+            "global",
+            {
+                "error": {
+                    "code": 404,
+                    "status": "NOT_FOUND",
+                    "message": "Publisher model was not found or your project does not have access to it.",
+                }
+            },
+            True,
+            id="global-json-not-found-accepted-after-iam-passes",
+        ),
+        pytest.param(
+            "global",
+            "<html>404 Not Found</html>",
+            False,
+            id="non-json-404-still-retried",
+        ),
+    ],
+)
+def test_wait_for_gemini_platform_readiness_404_handling_in_global(
+    ti_mod, monkeypatch, location: str, probe_payload: dict | str, should_pass: bool
+):
+    clock = [0.0]
+    monkeypatch.setattr(ti_mod.time, "monotonic", lambda: clock[0])
+    calls = 0
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 0):
+        nonlocal calls
+        del timeout
+        calls += 1
+        if calls == 1:
+            raise _http_error(
+                req.full_url,
+                403,
+                {"error": {"code": 403, "status": "PERMISSION_DENIED"}},
+            )
+        raise _http_error(req.full_url, 404, probe_payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    if should_pass:
+        ti_mod.wait_for_gemini_platform_readiness(
+            project_id="proj-pool",
+            location=location,
+            token_getter=lambda: "tok",
+            timeout_seconds=15.0,
+            poll_seconds=5.0,
+            sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        )
+        assert calls == 2
+    else:
+        with pytest.raises(RuntimeError, match="Gemini platform"):
+            ti_mod.wait_for_gemini_platform_readiness(
+                project_id="proj-pool",
+                location=location,
+                token_getter=lambda: "tok",
+                timeout_seconds=10.0,
+                poll_seconds=5.0,
+                sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+            )
+
+
+def test_verifier_test_sh_probes_judge_model_and_accepts_404_not_found() -> None:
+    test_sh = (
+        REPO_ROOT / "skills/create-google-cloud-task/template/tests/resources/test.sh"
+    ).read_text(encoding="utf-8")
+    assert "gemini-2.5-flash" not in test_sh
+    assert 'target_loc != "global"' not in test_sh
+    assert "JUDGE_MODEL:-gemini-4-argon" in test_sh
 
 
 def test_wait_for_gemini_platform_readiness_retries_cold_403_and_never_logs_token(
@@ -1164,3 +1240,373 @@ def test_provision_gemini_api_key_auto_retries_cold_activation_without_deletion_
         c for c in res["calls"] if c[:3] == ["services", "api-keys", "create"]
     ]
     assert len(create_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Cold-project runner API bootstrap, fast cleanup exit, and Dockerfile checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param("warm_existing_sa", id="warm-existing-sa-skips-serviceusage"),
+        pytest.param(
+            "cold_iam_disabled", id="cold-iam-disabled-batch-enables-and-retries-lag"
+        ),
+        pytest.param(
+            "cold_serviceusage_disabled",
+            id="cold-serviceusage-disabled-bootstraps-without-user-project-header",
+        ),
+    ],
+)
+def test_ensure_runner_bootstraps_cold_project_apis(
+    ti_mod,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    project_id = "benchhub-pool-prod-c9482a96"
+    email = f"harbor-task-runner@{project_id}.iam.gserviceaccount.com"
+    monkeypatch.setattr(ti_mod.time, "sleep", lambda _s: None)
+
+    class _FakeHostCreds:
+        valid = True
+        token = "ya29.host-user-token"
+
+        def refresh(self, _req: object) -> None:
+            return None
+
+    calls: list[tuple[str, str, str | None]] = []
+    state = {
+        "sa_created": scenario == "warm_existing_sa",
+        "su_enabled": scenario != "cold_serviceusage_disabled",
+        "iam_lag_left": 1,
+        "lro_polls": 0,
+    }
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 30):
+        del timeout
+        url = req.full_url
+        headers = {k.lower(): v for k, v in req.header_items()}
+        user_proj = headers.get("x-goog-user-project")
+        calls.append((req.get_method(), url, user_proj))
+
+        if url.endswith("/services/serviceusage.googleapis.com:enable"):
+            assert user_proj is None, (
+                "Enabling serviceusage itself must omit X-Goog-User-Project"
+            )
+            state["su_enabled"] = True
+            return _FakeHTTPResponse(200, {"name": "operations/su.self", "done": True})
+
+        if url.endswith("/services:batchEnable"):
+            if not state["su_enabled"] and user_proj == project_id:
+                raise _http_error(
+                    url,
+                    403,
+                    {
+                        "error": {
+                            "code": 403,
+                            "status": "PERMISSION_DENIED",
+                            "message": "Service Usage API has not been used in project before or it is disabled.",
+                            "details": [
+                                {
+                                    "reason": "SERVICE_DISABLED",
+                                    "service": "serviceusage.googleapis.com",
+                                }
+                            ],
+                        }
+                    },
+                )
+            raw_body = req.data.decode("utf-8") if req.data else "{}"
+            svc_ids = set(json.loads(raw_body).get("serviceIds", []))
+            for required_api in (
+                "iam.googleapis.com",
+                "iamcredentials.googleapis.com",
+                "sts.googleapis.com",
+                "cloudresourcemanager.googleapis.com",
+                "serviceusage.googleapis.com",
+                "apikeys.googleapis.com",
+            ):
+                assert required_api in svc_ids
+            return _FakeHTTPResponse(
+                200, {"name": "operations/su.batch1", "done": False}
+            )
+
+        if "/v1/operations/su.batch1" in url:
+            state["lro_polls"] += 1
+            return _FakeHTTPResponse(
+                200,
+                {"name": "operations/su.batch1", "done": state["lro_polls"] >= 2},
+            )
+
+        if url.endswith(f"/serviceAccounts/{email}") and req.get_method() == "GET":
+            if state["sa_created"]:
+                return _FakeHTTPResponse(200, {"email": email})
+            if scenario == "cold_serviceusage_disabled" and state["lro_polls"] < 2:
+                raise _http_error(
+                    url,
+                    403,
+                    {
+                        "error": {
+                            "code": 403,
+                            "status": "PERMISSION_DENIED",
+                            "details": [{"reason": "SERVICE_DISABLED"}],
+                        }
+                    },
+                )
+            raise _http_error(url, 404, {"error": {"code": 404, "status": "NOT_FOUND"}})
+
+        if (
+            url.endswith(f"/projects/{project_id}/serviceAccounts")
+            and req.get_method() == "POST"
+        ):
+            if state["iam_lag_left"] > 0:
+                state["iam_lag_left"] -= 1
+                raise _http_error(
+                    url,
+                    403,
+                    {
+                        "error": {
+                            "code": 403,
+                            "status": "PERMISSION_DENIED",
+                            "message": "Identity and Access Management (IAM) API has not been used in project before or it is disabled.",
+                            "details": [
+                                {
+                                    "reason": "SERVICE_DISABLED",
+                                    "service": "iam.googleapis.com",
+                                }
+                            ],
+                        }
+                    },
+                )
+            state["sa_created"] = True
+            return _FakeHTTPResponse(200, {"email": email})
+
+        if url.endswith(":getIamPolicy"):
+            return _FakeHTTPResponse(200, {"bindings": [], "etag": "etag1"})
+
+        if url.endswith(":setIamPolicy"):
+            return _FakeHTTPResponse(200, {"bindings": [], "etag": "etag2"})
+
+        raise AssertionError(f"Unexpected request: {req.get_method()} {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    changed = ti_mod.ensure_runner(
+        _FakeHostCreds(),
+        {"client_email": "caller@aux.iam.gserviceaccount.com"},
+        project_id,
+        email,
+    )
+    assert changed is True
+
+    su_calls = [u for _, u, _ in calls if "serviceusage.googleapis.com" in u]
+    if scenario == "warm_existing_sa":
+        assert su_calls == []
+    elif scenario == "cold_iam_disabled":
+        assert any(u.endswith("/services:batchEnable") for u in su_calls)
+        assert state["lro_polls"] == 2
+    else:
+        assert any(
+            u.endswith("/services/serviceusage.googleapis.com:enable") for u in su_calls
+        )
+        assert any(u.endswith("/services:batchEnable") for u in su_calls)
+
+
+def test_cleanup_skips_early_abort_and_admin_token_fallback_does_not_wait(
+    ti_mod,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleanup_sh = (
+        REPO_ROOT
+        / "skills/create-google-cloud-task/template/environment/scripts/google-cloud-cleanup-entrypoint.sh"
+    ).read_text(encoding="utf-8")
+    assert "/handoff/provision_env.sh" in cleanup_sh
+    assert "if [ ! -f /handoff/.provision_done ]" not in cleanup_sh
+
+    monkeypatch.syspath_prepend(str(TASK_IDENTITY_PATH.parent))
+    admin_token_path = (
+        REPO_ROOT
+        / "skills/create-google-cloud-task/template/environment/scripts/google-cloud-admin-token.py"
+    )
+    spec = importlib.util.spec_from_file_location("admin_token_mod", admin_token_path)
+    assert spec and spec.loader
+    admin_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(admin_mod)
+
+    observed_wait: list[bool] = []
+    orig_trial_creds = ti_mod.trial_credentials
+
+    def spy_trial_credentials(
+        adc_json: str,
+        project_id: str,
+        runner_setting: str,
+        bootstrap: bool = False,
+        wait: bool = True,
+    ):
+        observed_wait.append(wait)
+        raise RuntimeError("runner SA does not exist")
+
+    monkeypatch.setattr(
+        admin_mod, "_fetch_from_sidecar", lambda: (_ for _ in ()).throw(OSError("down"))
+    )
+    monkeypatch.setattr(
+        admin_mod.task_identity, "trial_credentials", spy_trial_credentials
+    )
+    monkeypatch.setenv("GOOGLE_ADC_JSON", '{"type":"authorized_user"}')
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "benchhub-pool-prod-c9482a96")
+    monkeypatch.setenv("GOOGLE_TASK_RUNNER_SA", "auto")
+
+    with pytest.raises(RuntimeError, match="runner SA does not exist"):
+        admin_mod.main()
+    assert observed_wait == [False]
+    del orig_trial_creds
+
+
+def test_dockerfiles_install_system_python3_and_uv() -> None:
+    tmpl = REPO_ROOT / "skills/create-google-cloud-task/template"
+    meta_df = (tmpl / "environment/metadata/Dockerfile").read_text(encoding="utf-8")
+    env_df = (tmpl / "environment/Dockerfile").read_text(encoding="utf-8")
+    ver_df = (tmpl / "tests/resources/Dockerfile").read_text(encoding="utf-8")
+
+    assert "python3" in meta_df and "bundledpythonunix" not in meta_df
+    for name, content in (
+        ("environment/metadata/Dockerfile", meta_df),
+        ("environment/Dockerfile", env_df),
+        ("tests/resources/Dockerfile", ver_df),
+    ):
+        assert "ghcr.io/astral-sh/uv:" in content, (
+            f"{name} should copy uv from official image"
+        )
+
+
+@pytest.mark.parametrize(
+    ("env_overrides", "expected_inference", "expected_exported"),
+    [
+        # Nothing set -> inference false, nothing exported to AGENT_ENV_FILE
+        ({}, "false", {}),
+        # GOOGLE_GENAI_USE_ENTERPRISE wins over GOOGLE_GENAI_USE_VERTEXAI and AGY_ADC_AUTH
+        (
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "true",
+                "GOOGLE_GENAI_USE_VERTEXAI": "false",
+                "AGY_ADC_AUTH": "false",
+            },
+            "true",
+            {"AGY_ADC_AUTH": "true", "GOOGLE_GENAI_USE_ENTERPRISE": "true"},
+        ),
+        (
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "false",
+                "GOOGLE_GENAI_USE_VERTEXAI": "true",
+                "AGY_ADC_AUTH": "true",
+            },
+            "false",
+            {},
+        ),
+        # GOOGLE_GENAI_USE_VERTEXAI used only when GOOGLE_GENAI_USE_ENTERPRISE is unset
+        (
+            {
+                "GOOGLE_GENAI_USE_VERTEXAI": "true",
+                "AGY_ADC_AUTH": "false",
+            },
+            "true",
+            {
+                "AGY_ADC_AUTH": "true",
+                "GOOGLE_GENAI_USE_ENTERPRISE": "true",
+                "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            },
+        ),
+        (
+            {
+                "GOOGLE_GENAI_USE_VERTEXAI": "false",
+                "AGY_ADC_AUTH": "true",
+            },
+            "false",
+            {},
+        ),
+        # AGY_ADC_AUTH fallback when both ENTERPRISE and VERTEXAI are unset
+        (
+            {"AGY_ADC_AUTH": "true"},
+            "true",
+            {"AGY_ADC_AUTH": "true", "GOOGLE_GENAI_USE_ENTERPRISE": "true"},
+        ),
+        # Explicit false must NOT write AGY_ADC_AUTH=false into AGENT_ENV_FILE (agy documents disable as unset)
+        (
+            {"AGY_ADC_AUTH": "false"},
+            "false",
+            {},
+        ),
+    ],
+)
+def test_compose_and_provision_inference_auth_precedence(
+    tmp_path: pathlib.Path,
+    env_overrides: dict[str, str],
+    expected_inference: str,
+    expected_exported: dict[str, str],
+) -> None:
+    tmpl = REPO_ROOT / "skills/create-google-cloud-task/template"
+    compose_text = (tmpl / "environment/docker-compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    expr_lines = [
+        line.strip().removeprefix("- AGENT_GEMINI_PLATFORM_INFERENCE=")
+        for line in compose_text.splitlines()
+        if "AGENT_GEMINI_PLATFORM_INFERENCE=" in line
+    ]
+    assert len(expr_lines) == 2
+    assert expr_lines[0] == expr_lines[1]
+    assert "GOOGLE_GENAI_USE_VERTEXAI=${GOOGLE_GENAI_USE_VERTEXAI:-}" in compose_text
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "AGENT_GEMINI_PLATFORM_INFERENCE",
+            "GOOGLE_GENAI_USE_ENTERPRISE",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "AGY_ADC_AUTH",
+        }
+    }
+    clean_env.update(env_overrides)
+
+    # 1. Verify docker-compose parameter expansion order
+    compose_eval = subprocess.run(
+        ["bash", "-u", "-c", f'printf "%s" "{expr_lines[0]}"'],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert compose_eval.stdout == expected_inference
+
+    # 2. Verify google-cloud-provision-entrypoint.sh export_agent_inference_auth_env
+    prov_script = tmpl / "environment/scripts/google-cloud-provision-entrypoint.sh"
+    agent_env_file = tmp_path / "agent_env.sh"
+    agent_env_file.write_text("", encoding="utf-8")
+    prov_cmd = (
+        f'export PROVISION_FUNCTIONS_ONLY=1 AGENT_ENV_FILE="{agent_env_file}"; '
+        f'source "{prov_script}"; export_agent_inference_auth_env'
+    )
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", prov_cmd],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    inspect_cmd = (
+        f'source "{agent_env_file}" && "{sys.executable}" -c '
+        "'import json, os; print(json.dumps({k: v for k, v in os.environ.items() "
+        'if k.startswith(("AGY_", "GOOGLE_GENAI_"))}))\''
+    )
+    inspect_proc = subprocess.run(
+        ["env", "-i", "bash", "-c", inspect_cmd],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    actual_exported = json.loads(inspect_proc.stdout.strip())
+    assert actual_exported == expected_exported

@@ -96,6 +96,7 @@ FORWARDED_ENV_KEYS = (
     "AGY_ADC_AUTH",
     "AGENT_GEMINI_PLATFORM_INFERENCE",
     "GOOGLE_GENAI_USE_ENTERPRISE",
+    "GOOGLE_GENAI_USE_VERTEXAI",
     "JUDGE_TIMEOUT_SEC",
     "JUDGE_ATTEMPT_TIMEOUT_SEC",
     "GOOGLE_MCP_SERVERS",
@@ -172,6 +173,14 @@ upload_job_results() {
 }
 trap upload_job_results EXIT
 
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq --no-install-recommends \\
+  ca-certificates curl git iptables jq python3 python3-venv docker-cli docker-compose docker-buildx >/dev/null
+export UV_INSTALL_DIR="/usr/local/bin"
+export UV_TOOL_BIN_DIR="/usr/local/bin"
+curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1
+export PATH="/usr/local/bin:${HOME}/.local/bin:/root/.local/bin:${PATH}"
+
 # Load trial environment variables staged in .trial_env.json
 if [ -f /workspace/.trial_env.json ]; then
   eval "$(python3 -c '
@@ -185,14 +194,6 @@ fi
 
 export GOOGLE_CLOUD_PROJECT="${SANDBOX_PROJECT}"
 export GOOGLE_CLOUD_REGION="${TARGET_REGION}"
-
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq --no-install-recommends \\
-  ca-certificates curl git iptables jq python3 python3-venv docker-cli docker-compose docker-buildx >/dev/null
-export UV_INSTALL_DIR="/usr/local/bin"
-export UV_TOOL_BIN_DIR="/usr/local/bin"
-curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1
-export PATH="/usr/local/bin:${HOME}/.local/bin:/root/.local/bin:${PATH}"
 
 # When /workspace is a named Docker volume (as in Cloud Build), sibling containers
 # started via /var/run/docker.sock resolve bind-mount paths against the host VM
@@ -304,7 +305,7 @@ PYEOF
     -e RELAY_SECRET="${RELAY_SECRET}" \\
     -e RELAY_PORT="${RELAY_PORT}" \\
     gcr.io/google.com/cloudsdktool/google-cloud-cli:slim \\
-    python3 -c '
+    nsenter -t 1 -m -- /usr/bin/python3 -c '
 import http.server, os
 secret = os.environ["RELAY_SECRET"]
 port = int(os.environ["RELAY_PORT"])
@@ -314,7 +315,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_response(403)
             self.end_headers()
             return
-        with open("/proc/1/root/tmp/.cb_adc_token.json", "rb") as f:
+        with open("/tmp/.cb_adc_token.json", "rb") as f:
             data = f.read()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -697,10 +698,8 @@ def _normalize_bool_env(val: str | None) -> str | None:
     return val.strip()
 
 
-def _has_gemini_api_key(harbor_args: list[str], env: dict[str, str]) -> bool:
+def _has_explicit_ae_gemini_api_key(harbor_args: list[str]) -> bool:
     key_names = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
-    if any(env.get(name, "").strip() for name in key_names):
-        return True
     for ae in _harbor_arg_values(harbor_args, "--ae", "--agent-env"):
         name, _, value = ae.partition("=")
         if name.strip() in key_names and value.strip():
@@ -708,44 +707,153 @@ def _has_gemini_api_key(harbor_args: list[str], env: dict[str, str]) -> bool:
     return False
 
 
-def resolve_agy_auth_env(
+def _has_gemini_api_key(harbor_args: list[str], env: dict[str, str]) -> bool:
+    key_names = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    if any(env.get(name, "").strip() for name in key_names):
+        return True
+    return _has_explicit_ae_gemini_api_key(harbor_args)
+
+
+def _explicit_model_provider(harbor_args: list[str]) -> str | None:
+    if "--skip-model-parsing" in harbor_args:
+        return None
+    for model in _harbor_arg_values(harbor_args, "-m", "--model"):
+        if "/" in model:
+            prefix, _, slug = model.partition("/")
+            if prefix in ("vertex_ai", "gemini", "google") and slug:
+                return prefix
+    return None
+
+
+def normalize_harbor_model_args(
     harbor_args: list[str], env: dict[str, str]
+) -> tuple[list[str], str | None]:
+    """Validate/default `-m` and return `(normalized_harbor_args, explicit_provider)`.
+
+    - Defaults `-a antigravity-cli` to `-m gemini-4-argon-medium` and `-a antigravity-sdk` to
+      `-m gemini-4-argon --ak reasoning_effort=medium`.
+    - Rejects `google/<slug>` unless `--skip-model-parsing` is set (Harbor >= 0.25.0 delegates
+      provider parsing to LiteLLM, which does not recognize `google/`).
+    - `vertex_ai/<slug>` selects Gemini platform (ADC); strips `vertex_ai/` for Antigravity
+      agents (whose Harbor 0.25.0 adapters reject `provider='vertex_ai'`) while preserving it
+      for `gemini-cli` and LiteLLM agents.
+    - `gemini/<slug>` selects Gemini API and requires `GEMINI_API_KEY` (or `GEMINI_API_KEY=auto`).
+    """
+    out = list(harbor_args)
+    agents_list = _harbor_arg_values(out, "-a", "--agent")
+    if "antigravity-cli" in agents_list:
+        if not _harbor_arg_values(out, "-m", "--model"):
+            out.extend(["-m", "gemini-4-argon-medium"])
+    elif "antigravity-sdk" in agents_list:
+        if not _harbor_arg_values(out, "-m", "--model"):
+            out.extend(["-m", "gemini-4-argon"])
+        if not any(
+            ak.partition("=")[0].strip() == "reasoning_effort"
+            for ak in _harbor_arg_values(out, "--ak", "--agent-kwarg")
+        ):
+            out.extend(["--ak", "reasoning_effort=medium"])
+
+    if "--skip-model-parsing" in out:
+        return out, None
+
+    explicit_provider = _explicit_model_provider(out)
+    if explicit_provider == "google":
+        raise ConfigError(
+            "Model prefix 'google/' is not supported by Harbor >= 0.25.0 (LiteLLM does not "
+            "recognize 'google/'). Pass unprefixed '-m <model>' (controlled by "
+            "GOOGLE_GENAI_USE_ENTERPRISE / GOOGLE_GENAI_USE_VERTEXAI / AGY_ADC_AUTH vs "
+            "GEMINI_API_KEY), '-m vertex_ai/<model>' for Gemini platform, or "
+            "'-m gemini/<model>' for Gemini API."
+        )
+    if explicit_provider == "vertex_ai":
+        if _has_explicit_ae_gemini_api_key(out):
+            raise ConfigError(
+                "Model prefix 'vertex_ai/' selects Gemini platform (ADC) and conflicts with "
+                "explicit --ae GEMINI_API_KEY / GOOGLE_API_KEY."
+            )
+        if any(agent in ANTIGRAVITY_AGENTS for agent in agents_list):
+            rewritten: list[str] = []
+            i = 0
+            while i < len(out):
+                arg = out[i]
+                if arg in ("-m", "--model") and i + 1 < len(out):
+                    val = out[i + 1]
+                    rewritten.extend([arg, val.removeprefix("vertex_ai/")])
+                    i += 2
+                    continue
+                if arg.startswith(("-m=", "--model=")):
+                    flag, _, val = arg.partition("=")
+                    rewritten.append(f"{flag}={val.removeprefix('vertex_ai/')}")
+                    i += 1
+                    continue
+                rewritten.append(arg)
+                i += 1
+            out = rewritten
+    elif explicit_provider == "gemini":
+        if not _has_gemini_api_key(out, env):
+            raise ConfigError(
+                "Model prefix 'gemini/' selects Gemini API and requires GEMINI_API_KEY "
+                "(or GEMINI_API_KEY=auto / GOOGLE_API_KEY)."
+            )
+
+    return out, explicit_provider
+
+
+def resolve_agy_auth_env(
+    harbor_args: list[str],
+    env: dict[str, str],
+    *,
+    explicit_provider: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve (AGY_ADC_AUTH, GOOGLE_GENAI_USE_ENTERPRISE) for a trial.
 
     Harbor reads AGY_ADC_AUTH from the host environment of `harbor run` (never pass it
     with --ae: the AUTH substring makes Harbor redact every literal "true").
-    For Antigravity agents (antigravity-cli, antigravity-sdk):
-    1. If GOOGLE_GENAI_USE_ENTERPRISE is set, set AGY_ADC_AUTH to that value.
-    2. If AGY_ADC_AUTH is None and (GEMINI_API_KEY is None or GEMINI_API_KEY == ""),
-       set AGY_ADC_AUTH = "true".
-    3. If GOOGLE_GENAI_USE_ENTERPRISE is None, set GOOGLE_GENAI_USE_ENTERPRISE = AGY_ADC_AUTH.
+    Precedence:
+    0. Explicit `-m vertex_ai/<model>` -> ("true", "true"); `-m gemini/<model>` -> ("false", "false").
+    1. `GOOGLE_GENAI_USE_ENTERPRISE` (if set), else `GOOGLE_GENAI_USE_VERTEXAI` (if set), sets `AGY_ADC_AUTH`.
+    2. For Antigravity agents, if `AGY_ADC_AUTH` is still None and `GEMINI_API_KEY` is unset/empty,
+       `AGY_ADC_AUTH = "true"`.
+    3. If neither `GOOGLE_GENAI_USE_ENTERPRISE` nor `GOOGLE_GENAI_USE_VERTEXAI` was set,
+       `GOOGLE_GENAI_USE_ENTERPRISE = AGY_ADC_AUTH`.
     """
+    provider = explicit_provider or _explicit_model_provider(harbor_args)
+    if provider == "vertex_ai":
+        return "true", "true"
+    if provider == "gemini":
+        return "false", "false"
+
     enterprise = _normalize_bool_env(env.get("GOOGLE_GENAI_USE_ENTERPRISE"))
+    vertexai = _normalize_bool_env(env.get("GOOGLE_GENAI_USE_VERTEXAI"))
+    effective_enterprise = enterprise if enterprise is not None else vertexai
     adc_auth = _normalize_bool_env(env.get("AGY_ADC_AUTH"))
 
     agents = _harbor_arg_values(harbor_args, "-a", "--agent")
     if not any(agent in ANTIGRAVITY_AGENTS for agent in agents):
-        if enterprise is not None:
-            adc_auth = enterprise
+        if effective_enterprise is not None:
+            adc_auth = effective_enterprise
+            out_enterprise = effective_enterprise
         elif adc_auth is not None:
-            enterprise = adc_auth
-        return adc_auth, enterprise
+            out_enterprise = adc_auth
+        else:
+            out_enterprise = None
+        return adc_auth, out_enterprise
 
-    # 1. If GOOGLE_GENAI_USE_ENTERPRISE is set, set AGY_ADC_AUTH to that value.
-    if enterprise is not None:
-        adc_auth = enterprise
+    # 1. Respect GOOGLE_GENAI_USE_ENTERPRISE first, falling back to GOOGLE_GENAI_USE_VERTEXAI.
+    if effective_enterprise is not None:
+        adc_auth = effective_enterprise
 
     # 2. If AGY_ADC_AUTH is None and (GEMINI_API_KEY is None or GEMINI_API_KEY == ""),
     #    AGY_ADC_AUTH=true.
     if adc_auth is None and not _has_gemini_api_key(harbor_args, env):
         adc_auth = "true"
 
-    # 3. If GOOGLE_GENAI_USE_ENTERPRISE is None, set GOOGLE_GENAI_USE_ENTERPRISE = AGY_ADC_AUTH.
-    if enterprise is None:
-        enterprise = adc_auth
+    # 3. Pair GOOGLE_GENAI_USE_ENTERPRISE with the resolved value.
+    out_enterprise = (
+        effective_enterprise if effective_enterprise is not None else adc_auth
+    )
 
-    return adc_auth, enterprise
+    return adc_auth, out_enterprise
 
 
 def resolve_agy_adc_auth(harbor_args: list[str], env: dict[str, str]) -> str | None:
@@ -2318,7 +2426,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-m",
         "--model",
         default="",
-        help="Model name passed to `harbor run -m` (e.g. google/gemini-4-argon-medium).",
+        help=(
+            "Model name passed to `harbor run -m` (e.g. gemini-4-argon-medium, "
+            "vertex_ai/gemini-4-argon-medium, or gemini/gemini-4-argon-medium)."
+        ),
     )
     parser.add_argument(
         "--ak",
@@ -2517,22 +2628,16 @@ def main(argv: list[str] | None = None) -> int:
             harbor_args.extend(["--ae", ae])
         harbor_args.extend(extra)
 
-        agents_list = _harbor_arg_values(harbor_args, "-a", "--agent")
-        if "antigravity-cli" in agents_list:
-            if not _harbor_arg_values(harbor_args, "-m", "--model"):
-                harbor_args.extend(["-m", "google/gemini-4-argon-medium"])
-        elif "antigravity-sdk" in agents_list:
-            if not _harbor_arg_values(harbor_args, "-m", "--model"):
-                harbor_args.extend(["-m", "google/gemini-4-argon"])
-            if not any(
-                ak.partition("=")[0].strip() == "reasoning_effort"
-                for ak in _harbor_arg_values(harbor_args, "--ak", "--agent-kwarg")
-            ):
-                harbor_args.extend(["--ak", "reasoning_effort=medium"])
+        harbor_args, explicit_provider = normalize_harbor_model_args(harbor_args, env)
+        if explicit_provider == "vertex_ai":
+            trial_env.pop("GEMINI_API_KEY", None)
+            trial_env.pop("GOOGLE_API_KEY", None)
 
         # Harbor reads AGY_ADC_AUTH from the host env of `harbor run`, which the build
         # step populates from .trial_env.json (AGENT_GEMINI_PLATFORM_INFERENCE follows it).
-        adc_auth, use_enterprise = resolve_agy_auth_env(harbor_args, env)
+        adc_auth, use_enterprise = resolve_agy_auth_env(
+            harbor_args, env, explicit_provider=explicit_provider
+        )
         if adc_auth is not None:
             trial_env["AGY_ADC_AUTH"] = adc_auth
         else:

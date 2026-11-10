@@ -57,7 +57,10 @@ def main() -> int:
             return 1
 
     source_creds, _, _ = task_identity.trial_credentials(
-        adc_json, project_id, os.environ.get("GOOGLE_TASK_RUNNER_SA", "")
+        adc_json,
+        project_id,
+        os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
+        wait=False,
     )
     roles = [
         r.strip()

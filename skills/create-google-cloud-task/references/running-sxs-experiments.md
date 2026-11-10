@@ -19,18 +19,18 @@ Every task created from `template/` keeps capabilities decoupled from the task d
 
 When running `antigravity-cli` or `antigravity-sdk` against Gemini platform (f.k.a. "Vertex AI") through the task's metadata sidecar:
 
-1. If `GOOGLE_GENAI_USE_ENTERPRISE` is set, `AGY_ADC_AUTH` is set to that value.
+1. If `GOOGLE_GENAI_USE_ENTERPRISE` is set, `AGY_ADC_AUTH` is set to that value; otherwise if `GOOGLE_GENAI_USE_VERTEXAI` is set, `AGY_ADC_AUTH` is set to `GOOGLE_GENAI_USE_VERTEXAI`.
 2. If `AGY_ADC_AUTH` is unset and `GEMINI_API_KEY` is unset or empty, `AGY_ADC_AUTH` defaults to `"true"`.
-3. If `GOOGLE_GENAI_USE_ENTERPRISE` is unset, it is set to the effective `AGY_ADC_AUTH` value.
+3. If neither `GOOGLE_GENAI_USE_ENTERPRISE` nor `GOOGLE_GENAI_USE_VERTEXAI` was set, `GOOGLE_GENAI_USE_ENTERPRISE` is set to the effective `AGY_ADC_AUTH` value.
 
-`cloud_build_runner.py` applies these three rules automatically on the host before invoking `harbor run`, and `environment/docker-compose.yaml` + `google-cloud-provision-entrypoint.sh` mirror the pairing inside the containers (`AGENT_GEMINI_PLATFORM_INFERENCE` follows `GOOGLE_GENAI_USE_ENTERPRISE` / `AGY_ADC_AUTH`). When running `harbor run` directly on your workstation without `GEMINI_API_KEY`, export `AGY_ADC_AUTH=true` in the shell so Harbor's host-side harness enables ADC mode.
+`cloud_build_runner.py` applies these rules automatically on the host before invoking `harbor run` (and also accepts `-m vertex_ai/<model>` or `-m gemini/<model>` to select Gemini platform vs. Gemini API per build), and `environment/docker-compose.yaml` + `google-cloud-provision-entrypoint.sh` apply the same precedence inside the containers (`AGENT_GEMINI_PLATFORM_INFERENCE` follows `GOOGLE_GENAI_USE_ENTERPRISE` -> `GOOGLE_GENAI_USE_VERTEXAI` -> `AGY_ADC_AUTH`). When running `harbor run` directly on your workstation without `GEMINI_API_KEY`, export `AGY_ADC_AUTH=true` in the shell so Harbor's host-side harness enables ADC mode.
 
 The verifier's LLM judge (`tests/resources/judge.py`) always runs with `AGY_ADC_AUTH=true` and `GOOGLE_GENAI_USE_ENTERPRISE=true` using `JUDGE_MODEL` (default `gemini-4-argon`) and `JUDGE_THINKING_LEVEL` (default `low`).
 
 ### Default model and reasoning effort
 
-- **Agents (`-a antigravity-cli`):** use `-m google/gemini-4-argon-medium` (medium reasoning effort; in ADC mode `agy` encodes reasoning effort in the model slug `gemini-4-argon-{low,medium,high}`, and Harbor's `antigravity-cli` harness only accepts `--ak reasoning_effort=medium` when `"flash"` is in the model name).
-- **Agents (`-a antigravity-sdk`):** use `-m google/gemini-4-argon --ak reasoning_effort=medium`.
+- **Agents (`-a antigravity-cli`):** use `-m gemini-4-argon-medium` (medium reasoning effort; in ADC mode `agy` encodes reasoning effort in the model slug `gemini-4-argon-{low,medium,high}`, and Harbor's `antigravity-cli` harness only accepts `--ak reasoning_effort=medium` when `"flash"` is in the model name).
+- **Agents (`-a antigravity-sdk`):** use `-m gemini-4-argon --ak reasoning_effort=medium`.
 - **Verifier Judge:** defaults to `JUDGE_MODEL=gemini-4-argon` and `JUDGE_THINKING_LEVEL=low`.
 
 ## 3. Passing a custom agent binary (`--ak binary_path=...`)
@@ -41,7 +41,7 @@ Harbor's `antigravity-cli` harness accepts `--ak binary_path=<path-to-linux-bina
 - **Local Docker/Podman:**
   ```bash
   uv run harbor run -p examples/cloud-run-troubleshoot -e docker \
-    -a antigravity-cli -m google/gemini-4-argon-medium \
+    -a antigravity-cli -m gemini-4-argon-medium \
     --ak binary_path=.local/agy-custom/agy -y
   ```
 - **Google Cloud Build:** `scripts/cloud_build_runner.py` automatically force-includes the local file referenced by `--ak binary_path=...` in the staging tarball (even if it sits inside a gitignored directory like `.local/`) and rewrites the path for the Cloud Build worker.
@@ -85,8 +85,9 @@ export GOOGLE_CLOUD_REGION=us-central1
 export AGY_ADC_AUTH=true
 export GOOGLE_GENAI_USE_ENTERPRISE=true
 
+./skills/create-google-cloud-task/scripts/materialize-examples.sh cloud-run-troubleshoot
 TASK=examples/cloud-run-troubleshoot
-MODEL=google/gemini-4-argon-medium
+MODEL=gemini-4-argon-medium
 AGY_BIN=.local/agy-custom/agy
 
 # 1. Baseline (no plugins, no skills, no MCP)
@@ -138,7 +139,7 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
   --sandbox-project my-sandbox-2 \
   --sandbox-project my-sandbox-3 \
   -p "$TASK" -n 3 --job-name sxs-baseline -y \
-  -a antigravity-cli -m google/gemini-4-argon-medium \
+  -a antigravity-cli -m gemini-4-argon-medium \
   --ak "binary_path=$AGY_BIN"
 
 # 2. Single plugin (`google-cloud-developer` fork, 3 trials)
@@ -149,7 +150,7 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
   --sandbox-project my-sandbox-3 \
   -p "$TASK" -n 3 --job-name sxs-gcd-plugin \
   --plugin .local/google-cloud-developer-fork -y \
-  -a antigravity-cli -m google/gemini-4-argon-medium \
+  -a antigravity-cli -m gemini-4-argon-medium \
   --ak "binary_path=$AGY_BIN"
 
 # 3. Multiple plugins + MCP config (3 trials)
@@ -162,7 +163,7 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
   --plugin .local/google-cloud-developer-fork \
   --plugin .local/cloud-run-helper \
   --mcp-config "$TASK/environment/mcp/google-developer-knowledge.json" -y \
-  -a antigravity-cli -m google/gemini-4-argon-medium \
+  -a antigravity-cli -m gemini-4-argon-medium \
   --ak "binary_path=$AGY_BIN"
 ```
 
@@ -170,7 +171,7 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
 
 Every trial records its inputs and results in standard files under `jobs/<job-name>/<task>__<trial-id>/`:
 
-- **`verifier/run_context.json`** (and `artifacts/handoff/run_context.json`): exact `harbor run` command, non-secret environment variables (`AGY_ADC_AUTH`, `GOOGLE_GENAI_USE_ENTERPRISE`, `GOOGLE_MCP_SERVERS`, `HARBOR_PLUGINS_DIR`, `HARBOR_MORE_INSTRUCTIONS`), plugin list, and target `sandbox_project`.
+- **`verifier/run_context.json`** (and `artifacts/handoff/run_context.json`): exact `harbor run` command, non-secret environment variables (`AGY_ADC_AUTH`, `GOOGLE_GENAI_USE_ENTERPRISE`, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_MCP_SERVERS`, `HARBOR_PLUGINS_DIR`, `HARBOR_MORE_INSTRUCTIONS`), plugin list, and target `sandbox_project`.
 - **`result.json`**:
   - `verifier_result.rewards`: `reward`, `deterministic_score`, and `judge_score`.
   - `agent_result.n_input_tokens`, `n_output_tokens`, `n_cache_tokens`, and `cost_usd`.
