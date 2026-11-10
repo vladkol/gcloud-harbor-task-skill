@@ -49,7 +49,6 @@ for _extra_path in (
     if _extra_path not in sys.path and os.path.isdir(_extra_path):
         sys.path.insert(0, _extra_path)
 
-CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 MCP_CONFIG_DIR = Path(
     os.environ.get("GOOGLE_MCP_CONFIG_DIR", "/etc/google-cloud-task/mcp")
 )

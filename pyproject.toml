@@ -51,13 +51,20 @@ target-version = "py313"
 extend-exclude = ["jobs", "examples/*/environment", "examples/*/tests/resources"]
 
 [tool.pytest.ini_options]
-testpaths = ["skills/create-google-cloud-task/scripts"]
+testpaths = ["skills/create-google-cloud-task/scripts/tests"]
+pythonpath = [
+  "skills/create-google-cloud-task/scripts",
+  "skills/create-google-cloud-task/template/environment/metadata",
+  "skills/create-google-cloud-task/template/tests/resources",
+]
 
 [tool.ty.environment]
 python-version = "3.13"
 extra-paths = [
   "skills/create-google-cloud-task/template/environment/metadata",  # task_identity, server
+  "skills/create-google-cloud-task/template/tests/resources",       # judge
   "skills/create-google-cloud-task/scripts",                        # cloud_build_runner
+  "skills/create-google-cloud-task/scripts/tests",                  # conftest
 ]
 
 [tool.ty.src]

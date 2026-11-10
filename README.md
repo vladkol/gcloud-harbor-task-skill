@@ -20,7 +20,8 @@ skills/create-google-cloud-task/     # the agent skill
 ├── references/                      #   architecture, Google MCP, running with Harbor, SxS experiments
 ├── scripts/
 │   ├── cloud_build_runner.py        #   remote Cloud Build execution + multi-trial pool
-│   └── materialize-examples.sh      #   materialize complete runnable tasks from template/ + examples/<task>/
+│   ├── materialize-examples.sh      #   materialize complete runnable tasks from template/ + examples/<task>/
+│   └── tests/                       #   host-side unit & integration tests (uv run pytest)
 ├── template/                        #   copy this to start a new task (shared infrastructure + skeleton)
 └── examples/                        #   task-specific overlays (only files changed or added over template/)
     ├── gcs-bucket/                  #     simple: gcloud provisioning + cleanup.sh

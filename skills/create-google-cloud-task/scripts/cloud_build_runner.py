@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -349,14 +349,11 @@ import json, os, pathlib, shutil
 
 ws = os.environ.get("EFFECTIVE_WS", "/workspace").rstrip("/")
 build_id = os.environ.get("BUILD_ID", "local")
-env_p = os.environ.get("REMOTE_PLUGIN_PATH", "").strip()
 spec_paths = []
 if os.path.isfile("/workspace/.trial_spec.json"):
     with open("/workspace/.trial_spec.json", encoding="utf-8") as f:
         spec = json.load(f)
     spec_paths = list(spec.get("remote_plugin_paths") or [])
-if env_p and env_p not in spec_paths:
-    spec_paths.insert(0, env_p)
 
 resolved = []
 for p in spec_paths:
@@ -430,8 +427,8 @@ extra = {
     "worker_project": os.environ.get("WORKER_PROJECT", ""),
     "region": os.environ.get("TARGET_REGION", ""),
 }
-if spec.get("plugin_dirs"):
-    extra["plugins"] = spec["plugin_dirs"]
+if spec.get("remote_plugin_paths"):
+    extra["plugins"] = spec["remote_plugin_paths"]
 ctx = build_run_context(sys.argv[1:], dict(os.environ), extra=extra)
 print(base64.b64encode(json.dumps(ctx, sort_keys=True).encode()).decode())
 RCPYEOF
@@ -527,7 +524,7 @@ class StagedArchive:
     tarball_path: pathlib.Path
     sha256: str
     remote_task_path: str
-    remote_plugin_path: str
+    remote_plugin_paths: list[str]
     remote_skills: list[str]
     remote_mcp_configs: list[str]
 
@@ -538,9 +535,6 @@ class TrialBuildItem:
     attempt_index: int
     source_gcs_uri: str
     remote_task_path: str
-    remote_plugin_path: str = ""
-    remote_skills: list[str] = field(default_factory=list)
-    remote_mcp_configs: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -854,11 +848,6 @@ def resolve_agy_auth_env(
     )
 
     return adc_auth, out_enterprise
-
-
-def resolve_agy_adc_auth(harbor_args: list[str], env: dict[str, str]) -> str | None:
-    """Return the resolved AGY_ADC_AUTH value for a trial."""
-    return resolve_agy_auth_env(harbor_args, env)[0]
 
 
 @dataclass(frozen=True)
@@ -1424,10 +1413,13 @@ def _is_ignored_by_rules(
     is_dir: bool,
     rules: list[_IgnoreRule],
 ) -> bool:
-    if (
-        rel_posix == "jobs"
-        or rel_posix.startswith("jobs/")
-        or rel_posix in (".env", ".envrc")
+    if rel_posix in (
+        "jobs",
+        "skills/create-google-cloud-task/scripts/tests",
+        ".env",
+        ".envrc",
+    ) or rel_posix.startswith(
+        ("jobs/", "skills/create-google-cloud-task/scripts/tests/")
     ):
         return True
     ignored = False
@@ -1682,8 +1674,6 @@ def create_staged_archive(
         else:
             remote_skills.append(raw_skill)
 
-    remote_plugin_path = remote_plugin_paths[0] if remote_plugin_paths else ""
-
     remote_mcp_configs: list[str] = []
     for idx, mcp_path in enumerate(mcp_config_paths):
         resolved_mcp = _resolve_input_path(mcp_path, ws_root)
@@ -1765,7 +1755,7 @@ def create_staged_archive(
         tarball_path=output_tar_gz,
         sha256=digest,
         remote_task_path=remote_task_path,
-        remote_plugin_path=remote_plugin_path,
+        remote_plugin_paths=remote_plugin_paths,
         remote_skills=remote_skills,
         remote_mcp_configs=remote_mcp_configs,
     )
@@ -1810,16 +1800,13 @@ def build_cloudbuild_config(
     sa_project: str,
     sa_email: str,
     bucket_name: str,
-    harbor_cmd_args: list[str] | None = None,
     machine_type: str = DEFAULT_MACHINE_TYPE,
     disk_size_gb: int = 100,
     timeout_sec: int = 5400,
     worker_pool: str = "",
-    harbor_package: str = "harbor",
     source_gcs_uri: str = "",
 ) -> dict[str, Any]:
     """Build the Cloud Build configuration dictionary for a single Harbor trial."""
-    del harbor_cmd_args, harbor_package
     clean_bucket = bucket_name.removeprefix("gs://").rstrip("/")
     norm_mt = machine_type.strip().upper().replace("-", "_")
     if norm_mt and norm_mt not in VALID_CLOUDBUILD_MACHINE_TYPES:
@@ -1846,7 +1833,6 @@ def build_cloudbuild_config(
             "_SANDBOX_PROJECT": "",
             "_TARGET_REGION": "",
             "_REMOTE_TASK_PATH": "",
-            "_REMOTE_PLUGIN_PATH": "",
             "_JOBS_BUCKET": clean_bucket,
             "_SA_EMAIL": sa_email,
         },
@@ -1861,7 +1847,6 @@ def build_cloudbuild_config(
                     "SANDBOX_PROJECT=${_SANDBOX_PROJECT}",
                     "TARGET_REGION=${_TARGET_REGION}",
                     "REMOTE_TASK_PATH=${_REMOTE_TASK_PATH}",
-                    "REMOTE_PLUGIN_PATH=${_REMOTE_PLUGIN_PATH}",
                     "JOBS_BUCKET=${_JOBS_BUCKET}",
                     "SA_EMAIL=${_SA_EMAIL}",
                 ],
@@ -1888,8 +1873,6 @@ def run_builds_with_project_pool(
     region: str,
     bucket_name: str,
     sa_email: str,
-    harbor_args: list[str],
-    remote_plugin_path: str,
     machine_type: str,
     disk_size_gb: int,
     timeout_sec: int,
@@ -1898,7 +1881,6 @@ def run_builds_with_project_pool(
     gcloud: Callable[..., Any],
     sleep_fn: Callable[[float], None] = time.sleep,
     sa_project: str | None = None,
-    harbor_package: str = "harbor",
 ) -> list[CompletedBuild]:
     """Schedule Cloud Build builds across `sandbox_projects`, rotating projects as builds finish."""
     if not sandbox_projects:
@@ -1929,12 +1911,10 @@ def run_builds_with_project_pool(
                     sa_project=effective_sa_project,
                     sa_email=sa_email,
                     bucket_name=clean_bucket,
-                    harbor_cmd_args=harbor_args,
                     machine_type=machine_type,
                     disk_size_gb=disk_size_gb,
                     timeout_sec=timeout_sec,
                     worker_pool=worker_pool,
-                    harbor_package=harbor_package,
                     source_gcs_uri=item.source_gcs_uri,
                 )
                 cfg_file.write_text(json.dumps(cb_config, indent=2), encoding="utf-8")
@@ -1943,7 +1923,6 @@ def run_builds_with_project_pool(
                     f"_SANDBOX_PROJECT={sb_project},"
                     f"_TARGET_REGION={region},"
                     f"_REMOTE_TASK_PATH={item.remote_task_path},"
-                    f"_REMOTE_PLUGIN_PATH={item.remote_plugin_path or remote_plugin_path},"
                     f"_JOBS_BUCKET={clean_bucket},"
                     f"_SA_EMAIL={sa_email}"
                 )
@@ -2680,9 +2659,6 @@ def main(argv: list[str] | None = None) -> int:
                             attempt_index=attempt,
                             source_gcs_uri=gcs_source_uri,
                             remote_task_path=staged.remote_task_path,
-                            remote_plugin_path=staged.remote_plugin_path,
-                            remote_skills=staged.remote_skills,
-                            remote_mcp_configs=staged.remote_mcp_configs,
                         )
                     )
 
@@ -2694,15 +2670,12 @@ def main(argv: list[str] | None = None) -> int:
             bucket_name=bucket_name,
             sa_email=sa_spec.email,
             sa_project=sa_spec.project,
-            harbor_args=harbor_args,
-            remote_plugin_path="",
             machine_type=args.machine_type,
             disk_size_gb=args.disk_size_gb,
             timeout_sec=args.timeout,
             worker_pool=args.worker_pool,
             poll_interval_sec=args.poll_interval,
             gcloud=gcloud,
-            harbor_package=args.harbor_package,
         )
 
         if not args.no_download and completed:

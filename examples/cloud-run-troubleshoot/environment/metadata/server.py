@@ -311,7 +311,6 @@ class MultiStageTokenBroker:
         self._allow_identity_token = allow_identity_token
         self._judge_unlock_secret: str | None = None
         self._admin_roles = admin_roles
-        self._cleanup_ips: set[str] = set()
         self._cleanup_caps: set[str] = set()
 
         self._http = urllib3.PoolManager()
@@ -352,20 +351,15 @@ class MultiStageTokenBroker:
         self._start_handoff_watcher()
 
     @staticmethod
-    def _parse_registration_lines(raw: str) -> tuple[set[str], set[str]]:
+    def _parse_registration_caps(raw: str) -> set[str]:
         caps: set[str] = set()
-        ips: set[str] = set()
         for raw_line in raw.splitlines():
             entry = raw_line.strip()
-            if not entry:
-                continue
             if entry.startswith("cap:"):
                 cap = entry[len("cap:") :].strip()
                 if cap:
                     caps.add(cap)
-            else:
-                ips.add(entry)
-        return caps, ips
+        return caps
 
     @staticmethod
     def _matches_capability(stage_cap: str, valid_caps: set[str]) -> bool:
@@ -374,48 +368,36 @@ class MultiStageTokenBroker:
         return any(hmac.compare_digest(cap, stage_cap) for cap in valid_caps)
 
     @classmethod
-    def _is_provision_client(cls, client_ip: str = "", stage_cap: str = "") -> bool:
+    def _is_provision_client(cls, stage_cap: str = "") -> bool:
         prov_ip_file = HANDOFF_DIR / ".provision_ip"
         prov_caps: set[str] = set()
-        prov_ips: set[str] = set()
         if prov_ip_file.exists():
             try:
-                prov_caps, prov_ips = cls._parse_registration_lines(
+                prov_caps = cls._parse_registration_caps(
                     prov_ip_file.read_text(encoding="utf-8")
                 )
             except OSError:
                 pass
-        if prov_caps:
-            return cls._matches_capability(stage_cap, prov_caps)
-        if not client_ip or client_ip == "127.0.0.1":
-            return True
-        return client_ip in prov_ips
+        return cls._matches_capability(stage_cap, prov_caps)
 
     def _ingest_cleanup_file(self) -> None:
-        if not hasattr(self, "_cleanup_ips"):
-            self._cleanup_ips = set()
         if not hasattr(self, "_cleanup_caps"):
             self._cleanup_caps = set()
         cleanup_ip_file = HANDOFF_DIR / ".cleanup_ip"
         if cleanup_ip_file.exists():
             try:
-                caps, ips = self._parse_registration_lines(
+                caps = self._parse_registration_caps(
                     cleanup_ip_file.read_text(encoding="utf-8")
                 )
-                if caps or ips:
+                if caps:
                     self._cleanup_caps.update(caps)
-                    self._cleanup_ips.update(ips)
                     cleanup_ip_file.unlink(missing_ok=True)
             except OSError:
                 pass
 
-    def _is_cleanup_client(self, client_ip: str = "", stage_cap: str = "") -> bool:
+    def _is_cleanup_client(self, stage_cap: str = "") -> bool:
         self._ingest_cleanup_file()
-        if self._cleanup_caps:
-            return self._matches_capability(stage_cap, self._cleanup_caps)
-        if not client_ip or client_ip == "127.0.0.1":
-            return False
-        return client_ip in self._cleanup_ips
+        return self._matches_capability(stage_cap, self._cleanup_caps)
 
     def _lock_to_agent_if_provision_done_locked(self) -> bool:
         if self._mode == "auto" and PROVISION_DONE_FILE.exists():
@@ -448,25 +430,21 @@ class MultiStageTokenBroker:
 
         threading.Thread(target=_watch, daemon=True).start()
 
-    def is_current_stage_disabled(
-        self, client_ip: str = "", stage_cap: str = ""
-    ) -> bool:
-        mode = self.effective_mode(client_ip=client_ip, stage_cap=stage_cap)
+    def is_current_stage_disabled(self, stage_cap: str = "") -> bool:
+        mode = self.effective_mode(stage_cap=stage_cap)
         if mode in ("admin", "cleanup"):
             return not self._admin_roles
         if mode == "judge":
             return not self._judge_set.roles
         return not self._agent_set.roles
 
-    def get_identity_token(
-        self, audience: str = "", client_ip: str = "", stage_cap: str = ""
-    ) -> str:
+    def get_identity_token(self, audience: str = "", stage_cap: str = "") -> str:
         """Return an OIDC ID token for gcloud auth print-identity-token when IDENTITY_ENDPOINT_ENABLED=true."""
         if not self._allow_identity_token:
             raise IdentityTokensDisabledError(
                 "Identity token endpoint is disabled (set IDENTITY_ENDPOINT_ENABLED=true to enable)."
             )
-        if self.is_current_stage_disabled(client_ip=client_ip, stage_cap=stage_cap):
+        if self.is_current_stage_disabled(stage_cap=stage_cap):
             raise PermissionError("Metadata server is disabled for this stage.")
         with self._mode_lock:
             if self._runner_email:
@@ -523,20 +501,16 @@ class MultiStageTokenBroker:
 
         return DEFAULT_NUMERIC_PROJECT_ID
 
-    def effective_mode(self, client_ip: str = "", stage_cap: str = "") -> str:
+    def effective_mode(self, stage_cap: str = "") -> str:
         with self._mode_lock:
-            is_cleanup = self._is_cleanup_client(
-                client_ip=client_ip, stage_cap=stage_cap
-            )
+            is_cleanup = self._is_cleanup_client(stage_cap=stage_cap)
             # Always enforce the irreversible `.provision_done` wipe even when handling a cleanup request.
             self._lock_to_agent_if_provision_done_locked()
             if is_cleanup:
                 return "cleanup"
             if self._mode == "auto":
-                # Before `.provision_done`, only the `provision` capability (or registered IP fallback) gets admin tokens.
-                if not self._is_provision_client(
-                    client_ip=client_ip, stage_cap=stage_cap
-                ):
+                # Before `.provision_done`, only the `provision` capability gets admin tokens.
+                if not self._is_provision_client(stage_cap=stage_cap):
                     return "agent"
                 return "admin"
             return self._mode
@@ -567,10 +541,8 @@ class MultiStageTokenBroker:
             self._mode = "admin"
             return True
 
-    def get_token_payload(
-        self, client_ip: str = "", stage_cap: str = ""
-    ) -> dict[str, object]:
-        mode = self.effective_mode(client_ip=client_ip, stage_cap=stage_cap)
+    def get_token_payload(self, stage_cap: str = "") -> dict[str, object]:
+        mode = self.effective_mode(stage_cap=stage_cap)
         if mode == "cleanup":
             cleanup_set = ScopedCredentialSet(
                 self._source_creds, self.project_id, self._admin_roles, self._request
@@ -663,11 +635,8 @@ class MetadataHandler(BaseHTTPRequestHandler):
         self._send(404, "Not Found\n")
 
     def do_GET(self) -> None:
-        client_ip = self.client_address[0] if self.client_address else ""
         stage_cap = self.headers.get(STAGE_CAP_HEADER, "").strip()
-        if self.broker.is_current_stage_disabled(
-            client_ip=client_ip, stage_cap=stage_cap
-        ):
+        if self.broker.is_current_stage_disabled(stage_cap=stage_cap):
             self._send(403, "Metadata server is disabled for this stage\n")
             return
 
@@ -805,9 +774,7 @@ class MetadataHandler(BaseHTTPRequestHandler):
                 return
             if norm == f"{base}/token":
                 try:
-                    token_payload = self.broker.get_token_payload(
-                        client_ip=client_ip, stage_cap=stage_cap
-                    )
+                    token_payload = self.broker.get_token_payload(stage_cap=stage_cap)
                     self._send(200, token_payload)
                 except Exception as exc:  # noqa: BLE001
                     self._send(500, f"Failed to mint project-scoped token: {exc}\n")
@@ -815,9 +782,7 @@ class MetadataHandler(BaseHTTPRequestHandler):
             if norm == f"{base}/identity":
                 try:
                     aud = query.get("audience", [""])[0]
-                    id_token = self.broker.get_identity_token(
-                        aud, client_ip=client_ip, stage_cap=stage_cap
-                    )
+                    id_token = self.broker.get_identity_token(aud, stage_cap=stage_cap)
                     self._send(200, id_token)
                 except IdentityTokensDisabledError as exc:
                     self._send(404, f"{exc}\n")
@@ -838,8 +803,6 @@ def main() -> None:
     _start_dns_forwarder()
 
     adc_json = os.environ.get("GOOGLE_ADC_JSON", "")
-    if adc_json.strip():
-        _ensure_metadata_ip_alias()
     project_id = (
         os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT", "")
     ).strip()
@@ -850,8 +813,7 @@ def main() -> None:
     )
     agent_roles = _with_inference_role(
         _parse_roles(
-            os.environ.get("AGENT_AVAILABLE_ROLES", "")
-            or os.environ.get("AVAILABLE_ROLES", ""),
+            os.environ.get("AGENT_AVAILABLE_ROLES", ""),
             DEFAULT_AGENT_ROLES,
         ),
         os.environ.get("AGENT_GEMINI_PLATFORM_INFERENCE", "false").strip().lower()
@@ -862,9 +824,9 @@ def main() -> None:
     )
     initial_mode = os.environ.get("INITIAL_METADATA_MODE", "auto").strip() or "auto"
     allow_identity_token = (
-        os.environ.get("IDENTITY_ENDPOINT_ENABLED")
-        or os.environ.get("ALLOW_IDENTITY_TOKENS", "false")
-    ).strip().lower() in TRUE_VALUES
+        os.environ.get("IDENTITY_ENDPOINT_ENABLED", "false").strip().lower()
+        in TRUE_VALUES
+    )
 
     broker = MultiStageTokenBroker(
         adc_json=adc_json,

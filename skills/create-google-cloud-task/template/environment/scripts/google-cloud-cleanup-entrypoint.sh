@@ -37,12 +37,7 @@ run_cleanup() {
   fi
 
   if [ -f /run/google-cloud-cleanup-cap ]; then
-    (umask 077 && {
-      printf 'cap:%s\n' "$(tr -d ' \n' </run/google-cloud-cleanup-cap)"
-      ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true
-    } >/handoff/.cleanup_ip) 2>/dev/null || true
-  else
-    ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' >/handoff/.cleanup_ip || true
+    (umask 077 && printf 'cap:%s\n' "$(tr -d ' \n' </run/google-cloud-cleanup-cap)" >/handoff/.cleanup_ip) 2>/dev/null || true
   fi
   if ! (umask 077 && python3 /usr/local/bin/google-cloud-admin-token.py >"${TOKEN_FILE}"); then
     rm -f /handoff/.cleanup_ip /run/google-cloud-cleanup-cap 2>/dev/null || true
@@ -106,10 +101,7 @@ ip route replace unreachable 169.254.169.254/32 2>/dev/null || true
 mkdir -p /handoff
 CLEANUP_CAP="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 (umask 077 && printf '%s\n' "${CLEANUP_CAP}" >/run/google-cloud-cleanup-cap)
-(umask 077 && {
-  printf 'cap:%s\n' "${CLEANUP_CAP}"
-  ip -4 -o addr show dev eth0 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true
-} >/handoff/.cleanup_ip) || true
+(umask 077 && printf 'cap:%s\n' "${CLEANUP_CAP}" >/handoff/.cleanup_ip) || true
 unset CLEANUP_CAP
 
 sleep infinity &

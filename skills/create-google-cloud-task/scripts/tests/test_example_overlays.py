@@ -11,11 +11,12 @@ import subprocess
 import tarfile
 
 import cloud_build_runner as cbr
+import conftest
 import pytest
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-SKILL_DIR = REPO_ROOT / "skills/create-google-cloud-task"
-MATERIALIZE_SCRIPT = SKILL_DIR / "scripts/materialize-examples.sh"
+REPO_ROOT = conftest.REPO_ROOT
+SKILL_DIR = conftest.SKILL_DIR
+MATERIALIZE_SCRIPT = conftest.SCRIPTS_DIR / "materialize-examples.sh"
 SYNC_OVERLAYS_SCRIPT = REPO_ROOT / "scripts/sync-example-overlays.sh"
 CHECK_INFRA_SCRIPT = REPO_ROOT / "scripts/check-shared-infra.sh"
 
@@ -408,7 +409,7 @@ def test_live_repository_overlays_are_valid_and_materialize_cleanly(
         assert os.access(mat / exe, os.X_OK), f"{exe} must be executable"
 
 
-def test_gitignore_keeps_examples_readme_and_cloud_build_stages_requested_task(
+def test_gitignore_keeps_examples_readme_and_cloud_build_excludes_host_tests(
     tmp_path: pathlib.Path,
 ) -> None:
     gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
@@ -416,8 +417,8 @@ def test_gitignore_keeps_examples_readme_and_cloud_build_stages_requested_task(
     assert "!/examples/README.md" in gitignore_text
     assert (REPO_ROOT / "examples/README.md").is_file()
 
-    # Verify Cloud Build staging honors /examples/* + !/examples/README.md while
-    # preserving skills/.../examples/** and force-including -p examples/<task>
+    # Verify Cloud Build staging honors /examples/* + !/examples/README.md, excludes
+    # host unit tests under skills/.../scripts/tests/, and force-includes -p examples/<task>
     ws = tmp_path / "ws"
     ws.mkdir()
     shutil.copy2(REPO_ROOT / ".gitignore", ws / ".gitignore")
@@ -428,6 +429,14 @@ def test_gitignore_keeps_examples_readme_and_cloud_build_stages_requested_task(
     _write(
         ws / "skills/create-google-cloud-task/examples/requested/task.toml",
         'name = "requested"\n',
+    )
+    _write(
+        ws / "skills/create-google-cloud-task/scripts/cloud_build_runner.py",
+        "# runner\n",
+    )
+    _write(
+        ws / "skills/create-google-cloud-task/scripts/tests/test_dummy.py",
+        "# host unit test\n",
     )
 
     tar_path = tmp_path / "staged.tar.gz"
@@ -444,5 +453,7 @@ def test_gitignore_keeps_examples_readme_and_cloud_build_stages_requested_task(
 
     assert "examples/README.md" in names
     assert "skills/create-google-cloud-task/examples/requested/task.toml" in names
+    assert "skills/create-google-cloud-task/scripts/cloud_build_runner.py" in names
+    assert "skills/create-google-cloud-task/scripts/tests/test_dummy.py" not in names
     assert "examples/requested/task.toml" in names
     assert "examples/unrequested/task.toml" not in names

@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import pathlib
-import sys
 import threading
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from typing import Any, Self
 
+import conftest
 import pytest
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-TEMPLATE_ENV_DIR = REPO_ROOT / "skills/create-google-cloud-task/template/environment"
-PROXY_SCRIPT = TEMPLATE_ENV_DIR / "scripts/google-cloud-mcp-proxy.py"
-MCP_DIR = TEMPLATE_ENV_DIR / "mcp"
+PROXY_SCRIPT = conftest.ENV_SCRIPTS_DIR / "google-cloud-mcp-proxy.py"
+MCP_DIR = conftest.MCP_DIR
 
 
 class _FakeUpstreamResponse:
@@ -43,17 +40,8 @@ class _FakeUpstreamResponse:
 
 
 @pytest.fixture(scope="module")
-def proxy_mod():
-    meta_dir = str(TEMPLATE_ENV_DIR / "metadata")
-    if meta_dir not in sys.path:
-        sys.path.insert(0, meta_dir)
-    spec = importlib.util.spec_from_file_location(
-        "google_cloud_mcp_proxy", PROXY_SCRIPT
-    )
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def proxy_mod() -> Any:
+    return conftest.load_script_module("google_cloud_mcp_proxy", PROXY_SCRIPT)
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +49,7 @@ def proxy_mod():
 # ---------------------------------------------------------------------------
 
 
-def test_mcp_registry_files_satisfy_invariants():
+def test_mcp_registry_files_satisfy_invariants() -> None:
     files = sorted(MCP_DIR.glob("*.json"))
     names = {f.stem for f in files}
     assert "autocloud" in names, (
@@ -85,7 +73,7 @@ def test_mcp_registry_files_satisfy_invariants():
         assert cfg["url"] == expected_proxy_url
 
 
-def test_autocloud_mcp_config_fields():
+def test_autocloud_mcp_config_fields() -> None:
     cfg = json.loads((MCP_DIR / "autocloud.json").read_text(encoding="utf-8"))[
         "mcpServers"
     ]["autocloud"]
@@ -117,8 +105,8 @@ class _FakeCreds:
 
 
 def test_token_provider_separates_host_adc_from_impersonated_runner(
-    proxy_mod, monkeypatch
-):
+    proxy_mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runner_creds = _FakeCreds("runner-sa-token")
     host_creds = _FakeCreds("vladkol-user-token")
 
@@ -244,8 +232,8 @@ def test_token_provider_separates_host_adc_from_impersonated_runner(
     ],
 )
 def test_enforce_jsonrpc_project_arg(
-    proxy_mod, env_project: str, incoming_payload: Any, expected_payload: Any
-):
+    proxy_mod: Any, env_project: str, incoming_payload: Any, expected_payload: Any
+) -> None:
     raw = json.dumps(incoming_payload).encode("utf-8")
     rewritten = proxy_mod.enforce_jsonrpc_project_arg(raw, env_project, "autocloud")
     assert json.loads(rewritten.decode("utf-8")) == expected_payload
@@ -257,8 +245,8 @@ def test_enforce_jsonrpc_project_arg(
 
 
 def test_rewrite_staged_plugins_mcp_preserves_timeouts_and_untouched_servers(
-    proxy_mod, tmp_path: pathlib.Path
-):
+    proxy_mod: Any, tmp_path: pathlib.Path
+) -> None:
     plugins_root = tmp_path / "plugins"
     pdir = plugins_root / "google-cloud-developer"
     (pdir / "com.google.antigravity").mkdir(parents=True)
@@ -430,7 +418,7 @@ def test_rewrite_staged_plugins_mcp_preserves_timeouts_and_untouched_servers(
 
 def _http_post_json(
     url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
-):
+) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -445,8 +433,8 @@ def _http_post_json(
 
 
 def test_proxy_off_by_default_then_enables_plugin_servers_with_host_adc(
-    proxy_mod, monkeypatch, tmp_path: pathlib.Path
-):
+    proxy_mod: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
     agent_handoff = tmp_path / "agent_handoff"
     agent_handoff.mkdir()
 
@@ -458,6 +446,7 @@ def test_proxy_off_by_default_then_enables_plugin_servers_with_host_adc(
     monkeypatch.setattr(proxy_mod, "AGENT_HANDOFF_DIR", agent_handoff)
 
     captured_calls: list[dict[str, Any]] = []
+    dk_key_state = {"val": "dk-restricted-key"}
 
     class FakeSession:
         def request(
@@ -469,7 +458,7 @@ def test_proxy_off_by_default_then_enables_plugin_servers_with_host_adc(
     class FakeTokens:
         def api_key(self, env_name: str) -> str:
             return (
-                "dk-restricted-key" if env_name == "DEVELOPERKNOWLEDGE_API_KEY" else ""
+                dk_key_state["val"] if env_name == "DEVELOPERKNOWLEDGE_API_KEY" else ""
             )
 
         def adc_token(self) -> str:
@@ -485,8 +474,7 @@ def test_proxy_off_by_default_then_enables_plugin_servers_with_host_adc(
     proxy_mod.ProxyHandler.tokens = FakeTokens()
     proxy_mod.ProxyHandler.project_id = "qwiklabs-asl-01-fe2b1677ced5"
     proxy_mod.ProxyHandler.session = FakeSession()
-    if hasattr(proxy_mod.ProxyHandler, "_plugin_servers_loaded"):
-        proxy_mod.ProxyHandler._plugin_servers_loaded = False
+    proxy_mod.ProxyHandler._plugin_servers_loaded = False
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), proxy_mod.ProxyHandler)
     port = server.server_address[1]
@@ -535,7 +523,7 @@ def test_proxy_off_by_default_then_enables_plugin_servers_with_host_adc(
         assert status == 400
         assert "OPERATOR_AGENT_PROJECT" in err_body["error"]
 
-        # 4. With OPERATOR_AGENT_PROJECT set: uses vladkol host token, X-Goog-User-Project=autocloud-1p-management,
+        # 4. With OPERATOR_AGENT_PROJECT set: uses host token, X-Goog-User-Project=autocloud-1p-management,
         #    enforces arguments.project="projects/autocloud-1p-management", and sets timeout=(10, 1200)
         monkeypatch.setenv("OPERATOR_AGENT_PROJECT", "autocloud-1p-management")
         status, _ok_body = _http_post_json(
@@ -578,10 +566,27 @@ def test_proxy_off_by_default_then_enables_plugin_servers_with_host_adc(
         assert "X-Goog-User-Project" not in dk_call["headers"]
         assert dk_call["timeout"] == (10, 600)
 
-        # 6. Unlisted Google MCP server remains blocked (403)
+        # 6. If org policy blocks API key creation (empty api_key), proxy falls back to runner ADC token
+        dk_key_state["val"] = ""
+        status, _ = _http_post_json(
+            f"{base}/developerknowledge.googleapis.com/mcp",
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+        )
+        assert status == 200
+        dk_fallback_call = captured_calls[2]
+        assert (
+            dk_fallback_call["headers"]["Authorization"]
+            == "Bearer impersonated-runner-token"
+        )
+        assert (
+            dk_fallback_call["headers"]["X-Goog-User-Project"]
+            == "qwiklabs-asl-01-fe2b1677ced5"
+        )
+
+        # 7. Unlisted Google MCP server remains blocked (403)
         status, _ = _http_post_json(
             f"{base}/bigquery.googleapis.com/mcp",
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/list"},
         )
         assert status == 403
     finally:
