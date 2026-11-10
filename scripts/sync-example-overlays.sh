@@ -66,7 +66,7 @@ list_rel_files() {
   local base="$1"
   (
     cd "${base}"
-    find . \( -name '__pycache__' -o -name '.DS_Store' \) -prune -o -type f -print | LC_ALL=C sort
+    find . \( -name '__pycache__' -o -name '.DS_Store' -o -name '.ruff_cache' -o -name '.pytest_cache' -o -name '.mypy_cache' -o -name '.terraform' \) -prune -o -type f -print | LC_ALL=C sort
   )
 }
 
@@ -115,8 +115,8 @@ build_overlay() {
 check_overlay_clean() {
   local overlay_dir="$1" task rel count=0 rc=0
   task="$(basename "${overlay_dir%/}")"
-  if [ -n "$(cd "${overlay_dir}" && find . \( -name '__pycache__' -o -name '.DS_Store' \) -print -quit)" ]; then
-    echo "JUNK: skills/create-google-cloud-task/examples/${task} contains __pycache__ or .DS_Store" >&2
+  if [ -n "$(cd "${overlay_dir}" && find . \( -name '__pycache__' -o -name '.DS_Store' -o -name '.ruff_cache' -o -name '.pytest_cache' -o -name '.mypy_cache' -o -name '.terraform' \) -print -quit)" ]; then
+    echo "JUNK: skills/create-google-cloud-task/examples/${task} contains cache or OS junk files" >&2
     rc=1
   fi
   while IFS= read -r rel; do

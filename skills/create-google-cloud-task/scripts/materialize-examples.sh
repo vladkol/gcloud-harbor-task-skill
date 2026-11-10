@@ -111,11 +111,18 @@ esac
 copy_layer() {
   local src="$1" dst="$2"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --exclude '__pycache__' --exclude '.DS_Store' "${src}/" "${dst}/"
+    rsync -a \
+      --exclude '__pycache__' \
+      --exclude '.DS_Store' \
+      --exclude '.ruff_cache' \
+      --exclude '.pytest_cache' \
+      --exclude '.mypy_cache' \
+      --exclude '.terraform' \
+      "${src}/" "${dst}/"
   else
     (
       cd "${src}"
-      find . \( -name '__pycache__' -o -name '.DS_Store' \) -prune -o -type f -print | while IFS= read -r rel; do
+      find . \( -name '__pycache__' -o -name '.DS_Store' -o -name '.ruff_cache' -o -name '.pytest_cache' -o -name '.mypy_cache' -o -name '.terraform' \) -prune -o -type f -print | while IFS= read -r rel; do
         rel="${rel#./}"
         mkdir -p "$(dirname "${dst}/${rel}")"
         rm -f "${dst}/${rel}"

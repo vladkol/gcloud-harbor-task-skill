@@ -36,8 +36,8 @@ trees_match() {
   fi
   [ -d "${a}" ] && [ -d "${b}" ] || return 1
   local list_a list_b rel
-  list_a="$(cd "${a}" && find . \( -name '__pycache__' -o -name '.DS_Store' \) -prune -o -type f -print | LC_ALL=C sort)"
-  list_b="$(cd "${b}" && find . \( -name '__pycache__' -o -name '.DS_Store' \) -prune -o -type f -print | LC_ALL=C sort)"
+  list_a="$(cd "${a}" && find . \( -name '__pycache__' -o -name '.DS_Store' -o -name '.ruff_cache' -o -name '.pytest_cache' -o -name '.mypy_cache' -o -name '.terraform' \) -prune -o -type f -print | LC_ALL=C sort)"
+  list_b="$(cd "${b}" && find . \( -name '__pycache__' -o -name '.DS_Store' -o -name '.ruff_cache' -o -name '.pytest_cache' -o -name '.mypy_cache' -o -name '.terraform' \) -prune -o -type f -print | LC_ALL=C sort)"
   [ "${list_a}" = "${list_b}" ] || return 1
   while IFS= read -r rel; do
     [ -n "${rel}" ] || continue
@@ -65,7 +65,7 @@ for task_dir in "${ROOT}"/examples/*/; do
   for rel in "${SHARED_PATHS[@]}"; do
     if ! trees_match "${TEMPLATE}/${rel}" "${task_dir}${rel}"; then
       echo "DRIFT: examples/${task}/${rel} differs from the template:" >&2
-      diff -r -q -x __pycache__ -x .DS_Store "${TEMPLATE}/${rel}" "${task_dir}${rel}" >&2 || true
+      diff -r -q -x __pycache__ -x .DS_Store -x .ruff_cache -x .pytest_cache -x .mypy_cache -x .terraform "${TEMPLATE}/${rel}" "${task_dir}${rel}" >&2 || true
       status=1
     fi
   done

@@ -252,12 +252,12 @@ chmod 0755 /judge_workspace
 DETERMINISTIC_SCORE="0.0"
 if [ -f /tests/verify.sh ]; then
   echo "=== [Stage 3.1] Running Deterministic Verification (/tests/verify.sh) ==="
-  if bash /tests/verify.sh; then
+  if bash /tests/verify.sh 2>&1; then
     DETERMINISTIC_SCORE="1.0"
     echo "[Stage 3.1] Deterministic checks PASSED (deterministic_score=1.0)"
   else
     DETERMINISTIC_SCORE="0.0"
-    echo "[Stage 3.1] Deterministic checks FAILED (deterministic_score=0.0)" >&2
+    echo "[Stage 3.1] Deterministic checks FAILED (deterministic_score=0.0)"
   fi
 else
   DETERMINISTIC_SCORE="1.0"

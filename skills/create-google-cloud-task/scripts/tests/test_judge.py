@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import pathlib
 
 import judge
 import pytest
@@ -189,3 +190,66 @@ def test_render_trajectory_analysis_md_includes_run_context_criteria_and_tokens(
     assert re_rendered.count("## Run Configuration") == 1
     assert re_rendered.count("## Evaluation Criteria Breakdown") == 1
     assert re_rendered.count("## Judge Token Usage") == 1
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_text"),
+    [
+        (
+            "Bearer ya29.a0AfB_byC-123.456_xyz end",
+            "Bearer ya29.[REDACTED] end",
+        ),
+        (
+            '{"stdout": "ya29.tok_one\\nya29.tok.two-2"}',
+            '{"stdout": "ya29.[REDACTED]\\nya29.[REDACTED]"}',
+        ),
+        (
+            "No OAuth token here (prefix ya29 without dot)",
+            "No OAuth token here (prefix ya29 without dot)",
+        ),
+    ],
+)
+def test_redact_tokens_scrubs_oauth_access_tokens(
+    raw_text: str, expected_text: str
+) -> None:
+    assert judge._redact_tokens(raw_text) == expected_text
+
+
+def test_judge_main_error_path_redacts_oauth_tokens_in_fallback_artifacts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("# Rubric\n", encoding="utf-8")
+    report = tmp_path / "judge_report.json"
+    traj = tmp_path / "judge_trajectory.json"
+    analysis = tmp_path / "trajectory_analysis.md"
+    leaked_tok = "ya29.c.JUDGE_LEAKED_SECRET_TOKEN_987"
+
+    async def boom(**_kw: object) -> judge.JudgeVerdict:
+        raise RuntimeError(f"Auth header failed: Authorization: Bearer {leaked_tok}")
+
+    monkeypatch.setattr(judge, "run_judge", boom)
+    monkeypatch.setattr(judge, "_load_run_context", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "judge.py",
+            "--rubric",
+            str(rubric),
+            "--judge-workspace",
+            str(tmp_path / "ws"),
+            "--report-path",
+            str(report),
+            "--trajectory-path",
+            str(traj),
+            "--analysis-path",
+            str(analysis),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        judge.main()
+    assert exc_info.value.code == 1
+    assert leaked_tok not in report.read_text(encoding="utf-8")
+    assert "ya29.[REDACTED]" in report.read_text(encoding="utf-8")
+    assert leaked_tok not in analysis.read_text(encoding="utf-8")
+    assert "ya29.[REDACTED]" in analysis.read_text(encoding="utf-8")

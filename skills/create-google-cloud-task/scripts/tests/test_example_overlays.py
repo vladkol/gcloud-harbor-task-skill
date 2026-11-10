@@ -21,6 +21,7 @@ SYNC_OVERLAYS_SCRIPT = REPO_ROOT / "scripts/sync-example-overlays.sh"
 CHECK_INFRA_SCRIPT = REPO_ROOT / "scripts/check-shared-infra.sh"
 
 EXPECTED_EXAMPLE_TASKS = (
+    "bq-ai-support-tickets",
     "bq-partner-rls-leak",
     "bq-partner-rls-leak-v2",
     "cloud-run-deploy-hermes-ssh",
@@ -28,6 +29,17 @@ EXPECTED_EXAMPLE_TASKS = (
     "gcs-bucket",
     "gke-dynamic-secret-scaleout",
     "google-cloud-permissions-audit",
+)
+
+IGNORED_CACHE_NAMES = frozenset(
+    {
+        "__pycache__",
+        ".DS_Store",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".terraform",
+    }
 )
 
 
@@ -58,7 +70,7 @@ def _tree_snapshot(root: pathlib.Path) -> dict[str, tuple[bytes, bool]]:
     """Map relative POSIX path -> (raw_bytes, is_executable), ignoring cache/OS files."""
     snap: dict[str, tuple[bytes, bool]] = {}
     for p in sorted(root.rglob("*")):
-        if "__pycache__" in p.parts or p.name == ".DS_Store" or not p.is_file():
+        if (IGNORED_CACHE_NAMES & set(p.parts)) or not p.is_file():
             continue
         is_exec = bool(stat.S_IMODE(p.stat().st_mode) & 0o111)
         snap[p.relative_to(root).as_posix()] = (p.read_bytes(), is_exec)
@@ -83,6 +95,10 @@ def mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     # Local untracked junk in template that must never leak into overlays or materialized tasks
     _write(tmpl / "environment/__pycache__/x.cpython-313.pyc", b"\x00pyc")
     _write(tmpl / ".DS_Store", b"dsstore")
+    _write(tmpl / ".ruff_cache/0.15.0/cache", b"ruff")
+    _write(tmpl / ".pytest_cache/v/cache/lastfailed", "{}\n")
+    _write(tmpl / ".mypy_cache/3.13/mod.meta.json", "{}\n")
+    _write(tmpl / "provision/.terraform/providers/lock", "tf\n")
 
     # Non-shared template skeleton
     _write(tmpl / "README.md", "# Template README\n")
@@ -175,6 +191,8 @@ def test_overlay_extraction_and_materialization_roundtrip(
     _run([str(mini_repo / "scripts/sync-example-overlays.sh")], cwd=mini_repo)
 
     overlay_dir = mini_repo / "skills/create-google-cloud-task/examples" / task_name
+    for cache_name in IGNORED_CACHE_NAMES:
+        assert not list(overlay_dir.rglob(cache_name))
     overlay_snapshot = _tree_snapshot(overlay_dir)
     assert set(overlay_snapshot) == expected_overlay_files
 
@@ -199,8 +217,8 @@ def test_overlay_extraction_and_materialization_roundtrip(
     )
     assert (mini_repo / "examples/README.md").is_file()
     assert _tree_snapshot(full_task) == expected_snapshot
-    assert not list(full_task.rglob("__pycache__"))
-    assert not list(full_task.rglob(".DS_Store"))
+    for cache_name in IGNORED_CACHE_NAMES:
+        assert not list(full_task.rglob(cache_name))
 
 
 # ---------------------------------------------------------------------------

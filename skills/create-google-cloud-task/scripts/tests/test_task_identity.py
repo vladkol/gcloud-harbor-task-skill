@@ -823,10 +823,149 @@ def test_id_token_retries_transient_iam_replica_lag(
         ti_mod.impersonated_credentials, "IDTokenCredentials", _FakeIDTokenCreds
     )
 
-    tok = ti_mod.id_token(cast(Any, object()), "https://example.run.app")
+    dummy_runner = object.__new__(ti_mod.impersonated_credentials.Credentials)
+    tok = ti_mod.id_token(dummy_runner, "https://example.run.app")
     assert tok == "oidc-id-token-ok"
     assert attempts == 3
     assert len(sleeps) == 2
+
+
+@pytest.mark.parametrize(
+    ("info", "http_responses", "expected_member"),
+    [
+        pytest.param(
+            {"account": "alice@example.com"},
+            [],
+            "user:alice@example.com",
+            id="account-field-user-skips-network",
+        ),
+        pytest.param(
+            {"account": "ci-runner@proj.iam.gserviceaccount.com"},
+            [],
+            "serviceAccount:ci-runner@proj.iam.gserviceaccount.com",
+            id="account-field-sa-skips-network",
+        ),
+        pytest.param(
+            {},
+            [
+                (200, {"scope": "https://www.googleapis.com/auth/cloud-platform"}),
+                (200, {"email": "oidc-user@example.com"}),
+            ],
+            "user:oidc-user@example.com",
+            id="falls-back-from-tokeninfo-to-oidc-userinfo",
+        ),
+    ],
+)
+def test_host_member_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, Any],
+    http_responses: list[tuple[int, dict[str, Any]]],
+    expected_member: str,
+) -> None:
+    seen_urls: list[str] = []
+    queue = list(http_responses)
+
+    def fake_api(
+        method: str, url: str, token: str, *args: object, **kwargs: object
+    ) -> tuple[int, dict[str, Any]]:
+        del method, token, args, kwargs
+        seen_urls.append(url)
+        return queue.pop(0)
+
+    monkeypatch.setattr(ti_mod, "_api", fake_api)
+    member = ti_mod.host_member(_StaticRootCredentials("tok"), info, "tok")
+    assert member == expected_member
+    assert len(seen_urls) == len(http_responses)
+
+
+def test_host_member_raises_actionable_error_when_scopes_lack_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ti_mod,
+        "_api",
+        lambda *_a, **_kw: (200, {"scope": "cloud-platform"}),
+    )
+    with pytest.raises(RuntimeError, match=r"userinfo\.email"):
+        ti_mod.host_member(_StaticRootCredentials("tok"), {}, "tok")
+
+
+def test_empty_token_and_type_guards_in_ensure_runner_and_id_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_creds = _StaticRootCredentials("")
+    monkeypatch.setattr("google.auth.transport.requests.Request", lambda: object())
+    with pytest.raises(RuntimeError, match="no access token"):
+        ti_mod.ensure_runner(
+            empty_creds,
+            {},
+            "proj-1",
+            "harbor-task-runner@proj-1.iam.gserviceaccount.com",
+        )
+
+    with pytest.raises(TypeError, match="impersonated runner credentials"):
+        ti_mod.id_token(cast(Any, _StaticRootCredentials("tok")), "aud")
+
+    class _EmptyIDTokenCreds:
+        def __init__(self, **_kw: object) -> None:
+            self.token: str | None = ""
+
+        def refresh(self, _req: object) -> None:
+            return None
+
+    monkeypatch.setattr(
+        ti_mod.impersonated_credentials, "IDTokenCredentials", _EmptyIDTokenCreds
+    )
+    with pytest.raises(RuntimeError, match="no identity token"):
+        ti_mod.id_token(
+            object.__new__(ti_mod.impersonated_credentials.Credentials), "aud-1"
+        )
+
+
+def test_ensure_runner_skips_host_member_and_sa_policy_when_token_creator_inherited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = "proj-inherited"
+    email = f"harbor-task-runner@{project_id}.iam.gserviceaccount.com"
+    seen_urls: list[str] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 30):
+        del timeout
+        url = req.full_url
+        seen_urls.append(url)
+        if url.endswith(f"/serviceAccounts/{email}") and req.get_method() == "GET":
+            return _FakeHTTPResponse(200, {"email": email})
+        if url.endswith(f"/projects/{project_id}:getIamPolicy"):
+            return _FakeHTTPResponse(
+                200,
+                {
+                    "bindings": [
+                        {"role": r, "members": [f"serviceAccount:{email}"]}
+                        for r in ti_mod.RUNNER_ROLES
+                    ],
+                    "etag": "e1",
+                },
+            )
+        if url.endswith(f"/serviceAccounts/{email}:testIamPermissions"):
+            return _FakeHTTPResponse(
+                200, {"permissions": ["iam.serviceAccounts.getAccessToken"]}
+            )
+        raise AssertionError(f"Unexpected request: {req.get_method()} {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    # Empty host_info with no client_email/account: succeeds without calling tokeninfo/userinfo!
+    changed = ti_mod.ensure_runner(
+        _StaticRootCredentials("ya29.custom-scope-token"),
+        {},
+        project_id,
+        email,
+    )
+    assert changed is False
+    assert any(u.endswith(":testIamPermissions") for u in seen_urls)
+    assert not any("tokeninfo" in u or "userinfo" in u for u in seen_urls)
+    assert not any(
+        u.endswith(f"/serviceAccounts/{email}:getIamPolicy") for u in seen_urls
+    )
 
 
 @pytest.mark.parametrize(
@@ -948,6 +1087,9 @@ def test_ensure_runner_bootstraps_cold_project_apis(
                 )
             state["sa_created"] = True
             return _FakeHTTPResponse(200, {"email": email})
+
+        if url.endswith(":testIamPermissions"):
+            return _FakeHTTPResponse(200, {"permissions": []})
 
         if url.endswith(":getIamPolicy"):
             return _FakeHTTPResponse(200, {"bindings": [], "etag": "etag1"})

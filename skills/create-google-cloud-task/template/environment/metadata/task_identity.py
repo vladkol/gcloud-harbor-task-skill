@@ -378,6 +378,12 @@ def _ensure_bootstrap_apis(token: str, project_id: str) -> None:
     _log(f"enabled bootstrap APIs on {project_id}: {', '.join(RUNNER_BOOTSTRAP_APIS)}")
 
 
+def _as_member(email: str) -> str:
+    """Format an email address as an IAM member string ('serviceAccount:...' or 'user:...')."""
+    kind = "serviceAccount" if email.endswith(".gserviceaccount.com") else "user"
+    return f"{kind}:{email}"
+
+
 def host_member(
     host_creds: google.auth.credentials.Credentials, info: dict, token: str
 ) -> str:
@@ -387,19 +393,24 @@ def host_member(
     )
     if isinstance(email, str) and email and email != "default":
         return f"serviceAccount:{email}"
-    status, data = _api(
-        "GET",
+    account = info.get("account")
+    if isinstance(account, str) and "@" in account:
+        return _as_member(account)
+    for url in (
         "https://oauth2.googleapis.com/tokeninfo?access_token="
         + urllib.parse.quote(token),
-        token,
+        "https://openidconnect.googleapis.com/v1/userinfo",
+    ):
+        status, data = _api("GET", url, token)
+        email = data.get("email") if status == 200 else None
+        if isinstance(email, str) and email:
+            return _as_member(email)
+    raise RuntimeError(
+        "could not determine the host ADC principal email (tokeninfo/userinfo returned no email; "
+        "re-run `gcloud auth application-default login` keeping the default "
+        "`openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/cloud-platform` scopes, "
+        "or set GOOGLE_TASK_RUNNER_SA=<sa-email>|none)"
     )
-    email = data.get("email") if status == 200 else None
-    if not isinstance(email, str) or not email:
-        raise RuntimeError(
-            "could not determine the host ADC principal email (tokeninfo returned no email)"
-        )
-    kind = "serviceAccount" if email.endswith(".gserviceaccount.com") else "user"
-    return f"{kind}:{email}"
 
 
 def _add_bindings(policy: dict, member: str, roles: tuple[str, ...]) -> bool:
@@ -484,6 +495,8 @@ def ensure_runner(
     if not host_creds.valid or not host_creds.token:
         host_creds.refresh(Request())
     token = str(host_creds.token or "")
+    if not token:
+        raise RuntimeError("host ADC refresh returned no access token")
     iam = "https://iam.googleapis.com/v1"
     sa_url = f"{iam}/projects/{project_id}/serviceAccounts/{email}"
 
@@ -539,16 +552,28 @@ def ensure_runner(
         f"project {project_id}",
         project_id=project_id,
     )
-    member = host_member(host_creds, host_info, token)
-    _ensure_policy(
-        f"{sa_url}:getIamPolicy",
-        f"{sa_url}:setIamPolicy",
+    perm_status, perm_data = _api(
+        "POST",
+        f"{sa_url}:testIamPermissions",
         token,
-        member,
-        (TOKEN_CREATOR_ROLE,),
-        email,
+        {"permissions": ["iam.serviceAccounts.getAccessToken"]},
         project_id=project_id,
+        retry_service_disabled=True,
     )
+    has_token_creator = perm_status == 200 and "iam.serviceAccounts.getAccessToken" in (
+        perm_data.get("permissions") or ()
+    )
+    if not has_token_creator:
+        member = host_member(host_creds, host_info, token)
+        _ensure_policy(
+            f"{sa_url}:getIamPolicy",
+            f"{sa_url}:setIamPolicy",
+            token,
+            member,
+            (TOKEN_CREATOR_ROLE,),
+            email,
+            project_id=project_id,
+        )
     return project_changed
 
 
@@ -750,10 +775,12 @@ def impersonate(
             time.sleep(10)
 
 
-def id_token(runner_creds: impersonated_credentials.Credentials, audience: str) -> str:
+def id_token(runner_creds: google.auth.credentials.Credentials, audience: str) -> str:
     """OIDC identity token for the runner service account."""
     from google.auth.transport.requests import Request
 
+    if not isinstance(runner_creds, impersonated_credentials.Credentials):
+        raise TypeError("identity tokens require impersonated runner credentials")
     creds = impersonated_credentials.IDTokenCredentials(
         target_credentials=runner_creds,
         target_audience=audience or DEFAULT_ID_TOKEN_AUDIENCE,
@@ -763,6 +790,8 @@ def id_token(runner_creds: impersonated_credentials.Credentials, audience: str) 
         lambda: creds.refresh(Request()),
         label="runner-id-token",
     )
+    if not creds.token:
+        raise RuntimeError(f"no identity token returned for audience {audience!r}")
     return creds.token
 
 

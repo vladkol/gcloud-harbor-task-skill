@@ -793,10 +793,10 @@ def test_verifier_test_sh_and_dockerfiles_invariants() -> None:
     assert proc.returncode == 0, proc.stderr
     text = test_sh.read_text(encoding="utf-8")
     assert '\nMETA_IP=""\n' in text
+    assert "if bash /tests/verify.sh 2>&1; then" in text
     assert "gemini-2.5-flash" not in text
     assert 'target_loc != "global"' not in text
     assert "JUDGE_MODEL:-gemini-4-argon" in text
-
     meta_df = (TEMPLATE_DIR / "environment/metadata/Dockerfile").read_text(
         encoding="utf-8"
     )
@@ -812,6 +812,54 @@ def test_verifier_test_sh_and_dockerfiles_invariants() -> None:
         assert "ghcr.io/astral-sh/uv:" in content, (
             f"{name} should copy uv from official image"
         )
+
+
+def test_server_main_writes_redacted_metadata_error_log_and_clears_stale_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    err_log = tmp_path / "metadata_error.log"
+    err_log.write_text("stale previous crash\n", encoding="utf-8")
+    leaked_tok = "ya29.c.SECRET_BOOTSTRAP_TOKEN_555"
+
+    monkeypatch.setattr(server, "HANDOFF_DIR", tmp_path)
+    monkeypatch.setattr(server.signal, "signal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server, "_ensure_public_dns_resolv_conf", lambda: None)
+    monkeypatch.setattr(server, "_start_dns_forwarder", lambda **_kw: None)
+    monkeypatch.setattr(
+        server,
+        "MultiStageTokenBroker",
+        lambda **_kw: (_ for _ in ()).throw(
+            RuntimeError(f"IAM bootstrap failed with Bearer {leaked_tok}")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="IAM bootstrap failed"):
+        server.main()
+
+    logged = err_log.read_text(encoding="utf-8")
+    assert "stale previous crash" not in logged
+    assert leaked_tok not in logged
+    assert "RuntimeError: IAM bootstrap failed with Bearer ya29.[REDACTED]" in logged
+
+
+def test_metadata_route_fails_immediately_when_metadata_error_log_present(
+    tmp_path: pathlib.Path,
+) -> None:
+    err_log = tmp_path / "metadata_error.log"
+    err_log.write_text(
+        "RuntimeError: host ADC refresh returned no access token\n",
+        encoding="utf-8",
+    )
+    rc, _, stderr, _ = _run_metadata_route_harness(
+        tmp_path,
+        variant="environment",
+        dns_responses=["172.18.0.2"],
+        curl_outcomes=[(7, "")],
+        extra_env={"METADATA_ERROR_LOG": str(err_log)},
+    )
+    assert rc == 1
+    assert "metadata sidecar failed during startup" in stderr
+    assert "host ADC refresh returned no access token" in stderr
 
 
 @pytest.mark.parametrize(

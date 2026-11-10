@@ -799,52 +799,72 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
-    _ensure_public_dns_resolv_conf()
-    _start_dns_forwarder()
+    error_log = HANDOFF_DIR / "metadata_error.log"
+    try:
+        error_log.unlink(missing_ok=True)
+    except OSError:
+        pass
 
-    adc_json = os.environ.get("GOOGLE_ADC_JSON", "")
-    project_id = (
-        os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT", "")
-    ).strip()
-    region = os.environ.get("GOOGLE_CLOUD_REGION", "").strip()
+    try:
+        _ensure_public_dns_resolv_conf()
+        _start_dns_forwarder()
 
-    admin_roles = _parse_roles(
-        os.environ.get("ADMIN_AVAILABLE_ROLES", ""), DEFAULT_ADMIN_ROLES
-    )
-    agent_roles = _with_inference_role(
-        _parse_roles(
-            os.environ.get("AGENT_AVAILABLE_ROLES", ""),
-            DEFAULT_AGENT_ROLES,
-        ),
-        os.environ.get("AGENT_GEMINI_PLATFORM_INFERENCE", "false").strip().lower()
-        in TRUE_VALUES,
-    )
-    judge_roles = _parse_roles(
-        os.environ.get("JUDGE_AVAILABLE_ROLES", ""), DEFAULT_JUDGE_ROLES
-    )
-    initial_mode = os.environ.get("INITIAL_METADATA_MODE", "auto").strip() or "auto"
-    allow_identity_token = (
-        os.environ.get("IDENTITY_ENDPOINT_ENABLED", "false").strip().lower()
-        in TRUE_VALUES
-    )
+        adc_json = os.environ.get("GOOGLE_ADC_JSON", "")
+        project_id = (
+            os.environ.get("GOOGLE_CLOUD_PROJECT")
+            or os.environ.get("GCLOUD_PROJECT", "")
+        ).strip()
+        region = os.environ.get("GOOGLE_CLOUD_REGION", "").strip()
 
-    broker = MultiStageTokenBroker(
-        adc_json=adc_json,
-        project_id=project_id,
-        region=region,
-        admin_roles=admin_roles,
-        agent_roles=agent_roles,
-        judge_roles=judge_roles,
-        initial_mode=initial_mode,
-        allow_identity_token=allow_identity_token,
-        runner_setting=os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
-    )
-    MetadataHandler.broker = broker
+        admin_roles = _parse_roles(
+            os.environ.get("ADMIN_AVAILABLE_ROLES", ""), DEFAULT_ADMIN_ROLES
+        )
+        agent_roles = _with_inference_role(
+            _parse_roles(
+                os.environ.get("AGENT_AVAILABLE_ROLES", ""),
+                DEFAULT_AGENT_ROLES,
+            ),
+            os.environ.get("AGENT_GEMINI_PLATFORM_INFERENCE", "false").strip().lower()
+            in TRUE_VALUES,
+        )
+        judge_roles = _parse_roles(
+            os.environ.get("JUDGE_AVAILABLE_ROLES", ""), DEFAULT_JUDGE_ROLES
+        )
+        initial_mode = os.environ.get("INITIAL_METADATA_MODE", "auto").strip() or "auto"
+        allow_identity_token = (
+            os.environ.get("IDENTITY_ENDPOINT_ENABLED", "false").strip().lower()
+            in TRUE_VALUES
+        )
 
-    _ensure_metadata_ip_alias()
+        broker = MultiStageTokenBroker(
+            adc_json=adc_json,
+            project_id=project_id,
+            region=region,
+            admin_roles=admin_roles,
+            agent_roles=agent_roles,
+            judge_roles=judge_roles,
+            initial_mode=initial_mode,
+            allow_identity_token=allow_identity_token,
+            runner_setting=os.environ.get("GOOGLE_TASK_RUNNER_SA", ""),
+        )
+        MetadataHandler.broker = broker
 
-    port = int(os.environ.get("PORT", "80"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), MetadataHandler)
+        _ensure_metadata_ip_alias()
+
+        port = int(os.environ.get("PORT", "80"))
+        server = ThreadingHTTPServer(("0.0.0.0", port), MetadataHandler)
+    except Exception as exc:
+        try:
+            HANDOFF_DIR.mkdir(parents=True, exist_ok=True)
+            msg = re.sub(
+                r"ya29\.[A-Za-z0-9._-]+",
+                "ya29.[REDACTED]",
+                f"{type(exc).__name__}: {exc}\n",
+            )
+            error_log.write_text(msg, encoding="utf-8")
+        except OSError:
+            pass
+        raise
     server.serve_forever()
 
 

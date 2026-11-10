@@ -15,6 +15,7 @@ set -euo pipefail
 HOSTS_FILE="${METADATA_HOSTS_FILE:-/etc/hosts}"
 RESOLV_CONF="${METADATA_RESOLV_CONF:-/etc/resolv.conf}"
 STAGE_CAP_FILE="${METADATA_STAGE_CAP_FILE:-/run/google-cloud-stage-cap}"
+ERROR_LOG_FILE="${METADATA_ERROR_LOG:-/handoff/metadata_error.log}"
 MISSING_DNS_MAX="${METADATA_MISSING_DNS_MAX:-20}"
 DEAD_IP_MAX_TIMEOUTS="${METADATA_DEAD_IP_MAX_TIMEOUTS:-15}"
 WAIT_TIMEOUT_SECONDS="${METADATA_WAIT_TIMEOUT_SECONDS:-330}"
@@ -248,12 +249,21 @@ if [ -f "${STAGE_CAP_FILE}" ]; then
   unset stage_cap_val
 fi
 
+dump_metadata_error() {
+  [ -s "${ERROR_LOG_FILE}" ] && cat "${ERROR_LOG_FILE}" >&2 || true
+}
+
 missing_dns=0
 dead_ip_timeouts=0
 forwarder_started=0
 forwarder_checks=0
 SECONDS=0
 while [ "${SECONDS}" -lt "${WAIT_TIMEOUT_SECONDS}" ]; do
+  if [ -s "${ERROR_LOG_FILE}" ]; then
+    echo "ERROR: metadata sidecar failed during startup:" >&2
+    dump_metadata_error
+    exit 1
+  fi
   META_IP="$(getent ahostsv4 metadata | awk 'NR==1 {print $1}' || true)"
   if [ -n "${META_IP}" ]; then
     missing_dns=0
@@ -297,6 +307,7 @@ while [ "${SECONDS}" -lt "${WAIT_TIMEOUT_SECONDS}" ]; do
       dead_ip_timeouts=$((dead_ip_timeouts + 1))
       if [ "${dead_ip_timeouts}" -ge "${DEAD_IP_MAX_TIMEOUTS}" ]; then
         echo "ERROR: metadata sidecar at ${META_IP} is not reachable (repeated bridge connection timeouts)." >&2
+        dump_metadata_error
         exit 1
       fi
     else
@@ -307,6 +318,7 @@ while [ "${SECONDS}" -lt "${WAIT_TIMEOUT_SECONDS}" ]; do
     missing_dns=$((missing_dns + 1))
     if [ "${missing_dns}" -ge "${MISSING_DNS_MAX}" ]; then
       echo "ERROR: metadata sidecar is not running (DNS resolution for 'metadata' failed)." >&2
+      dump_metadata_error
       exit 1
     fi
   fi
@@ -314,4 +326,5 @@ while [ "${SECONDS}" -lt "${WAIT_TIMEOUT_SECONDS}" ]; do
 done
 
 echo "ERROR: timed out waiting for metadata sidecar to respond." >&2
+dump_metadata_error
 exit 1

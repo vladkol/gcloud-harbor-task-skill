@@ -3,8 +3,8 @@
 ## Prerequisites
 
 - **Harbor:** [harbor-framework/harbor](https://github.com/harbor-framework/harbor). Install it with `uv tool install harbor`, or run `uv run harbor …` from a Harbor checkout. It must support `--mcp-config`, separate verifier environments (`[verifier] environment_mode = "separate"`), and service-scoped artifacts (`{ source, service }`).
-- **A local container runtime with Compose:** Docker Engine plus the Compose v2 plugin, or Podman 5 plus a compose provider (see below).
-- **Application Default Credentials:** `gcloud auth application-default login`. The identity needs `roles/editor` + `roles/iam.securityAdmin` (and `roles/iap.tunnelResourceAccessor` for SSH tasks) on the project for the default `ADMIN_AVAILABLE_ROLES` and `GOOGLE_TASK_RUNNER_SA=auto` bootstrap. No `roles/owner` is needed anywhere.
+- **A local container runtime with Compose v2:** Docker Engine plus the Compose v2 plugin (`docker info && docker compose version`), or Podman 5 plus a compose provider (see below).
+- **Application Default Credentials:** `gcloud auth application-default login`. The identity needs `roles/editor` + `roles/iam.securityAdmin` (and `roles/iap.tunnelResourceAccessor` for SSH tasks) on the project for the default `ADMIN_AVAILABLE_ROLES` and `GOOGLE_TASK_RUNNER_SA=auto` bootstrap. No `roles/owner` is needed anywhere. If passing custom `--scopes`, keep the default `userinfo.email` scope so the first-time `GOOGLE_TASK_RUNNER_SA=auto` bootstrap can resolve the caller's email.
 - **A disposable Google Cloud project.** Tasks create and delete real resources there.
 
 ## Environment variables (exported in the shell that runs `harbor run`)
@@ -144,7 +144,9 @@ uv run python skills/create-google-cloud-task/scripts/cloud_build_runner.py \
 
 | Symptom | Likely cause / fix |
 |---|---|
-| `HealthcheckError … /tmp/.google_cloud_task_ready` | `main` exited or Stage 1 failed (`.provision_rc != 0`). Check `docker logs <trial>-main-1` and `/handoff/provision.log` in the artifacts. Common causes: Stage 1 failed; a missing `GOOGLE_ADC_JSON` / `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_REGION`; gcloud can't get a token from the metadata sidecar |
+| `HealthcheckError … /tmp/.google_cloud_task_ready` or healthcheck timeout | `main` exited, Stage 1 failed (`.provision_rc != 0`), or `metadata` crashed during startup (DNS, IP-alias, credential, or server initialization). Check `/handoff/provision.log` and `/handoff/metadata_error.log` in the artifacts, or `docker logs <trial>-metadata-1` and `docker logs <trial>-main-1`. Common causes: Stage 1 failure; missing `GOOGLE_ADC_JSON` / `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_REGION`; gcloud can't reach the metadata sidecar |
+| `could not determine the host ADC principal email (tokeninfo/userinfo returned no email…)` | Host ADC was created with custom `--scopes` that omitted `userinfo.email`, and the caller does not yet hold `roles/iam.serviceAccountTokenCreator` on `harbor-task-runner@<project>`. Re-run `gcloud auth application-default login` with the default scopes, or set `GOOGLE_TASK_RUNNER_SA=<sa-email>\|none` |
+| `unknown flag: --project-name` or `Cannot connect to the Docker daemon` | The Compose v2 CLI plugin (`docker compose`) is missing or the container daemon isn't running. Verify with `docker info && docker compose version` |
 | `gcloud crashed (MetadataServerException): The request is rejected` | Something returned 403 to gcloud's ID-token fetch. The current template returns 404 when identity tokens are disabled; make sure the task's `environment/` is in sync with the template |
 | `Agent install failed: '>>>> Executing external compose provider…'` | Podman's compose banner. Export `PODMAN_COMPOSE_WARNING_LOGS=false` |
 | An MCP call returns 403 from the proxy | The server isn't in `GOOGLE_MCP_SERVERS`, or its `url` doesn't match its `httpUrl` (see the proxy's startup log) |

@@ -642,14 +642,16 @@ async def run_judge(
 
     judge_trajectory_path.parent.mkdir(parents=True, exist_ok=True)
     judge_trajectory_path.write_text(
-        json.dumps(
-            {
-                "model": model_name,
-                "token_usage": token_usage.model_dump(),
-                "failed_attempts": failed_attempts,
-                "steps": steps_log,
-            },
-            indent=2,
+        _redact_tokens(
+            json.dumps(
+                {
+                    "model": model_name,
+                    "token_usage": token_usage.model_dump(),
+                    "failed_attempts": failed_attempts,
+                    "steps": steps_log,
+                },
+                indent=2,
+            )
         )
     )
 
@@ -658,14 +660,14 @@ async def run_judge(
     verdict.run_context = _load_run_context()
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(verdict.model_dump_json(indent=2))
+    report_path.write_text(_redact_tokens(verdict.model_dump_json(indent=2)))
 
     existing_md = (
         analysis_path.read_text(encoding="utf-8") if analysis_path.exists() else None
     )
     rendered_md = _render_trajectory_analysis_md(verdict, model_name, existing_md)
     analysis_path.parent.mkdir(parents=True, exist_ok=True)
-    analysis_path.write_text(rendered_md, encoding="utf-8")
+    analysis_path.write_text(_redact_tokens(rendered_md), encoding="utf-8")
 
     print(
         f"[Stage 3.2] Judge verdict: score={verdict.judge_score:.2f}, "
@@ -680,6 +682,11 @@ async def run_judge(
         f"steps={token_usage.n_model_steps}, attempts={token_usage.n_attempts})"
     )
     return verdict
+
+
+def _redact_tokens(text: str) -> str:
+    """Redact Google OAuth2 access tokens before persisting judge artifacts."""
+    return re.sub(r"ya29\.[A-Za-z0-9._-]+", "ya29.[REDACTED]", text)
 
 
 def main() -> None:
@@ -741,7 +748,10 @@ def main() -> None:
             )
         )
     except Exception as exc:
-        print(f"[Stage 3.2] Judge failed with error: {exc}", file=sys.stderr)
+        print(
+            _redact_tokens(f"[Stage 3.2] Judge failed with error: {exc}"),
+            file=sys.stderr,
+        )
         fallback = JudgeVerdict(
             judge_score=0.0,
             passed=False,
@@ -750,12 +760,14 @@ def main() -> None:
             run_context=_load_run_context(),
         )
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
-        args.report_path.write_text(fallback.model_dump_json(indent=2))
+        args.report_path.write_text(_redact_tokens(fallback.model_dump_json(indent=2)))
         args.analysis_path.parent.mkdir(parents=True, exist_ok=True)
         args.analysis_path.write_text(
-            f"# Agent Trajectory & Evaluation Analysis\n\nJudge execution error: `{exc}`\n"
-            + "\n".join(_render_run_context_md(fallback.run_context))
-            + "\n",
+            _redact_tokens(
+                f"# Agent Trajectory & Evaluation Analysis\n\nJudge execution error: `{exc}`\n"
+                + "\n".join(_render_run_context_md(fallback.run_context))
+                + "\n"
+            ),
             encoding="utf-8",
         )
         sys.exit(1)
