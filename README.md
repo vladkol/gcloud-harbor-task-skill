@@ -31,7 +31,8 @@ skills/create-google-cloud-task/     # the agent skill
     ├── cloud-run-troubleshoot/      #     complex: Terraform, packaged Python app, multiple obstacles
     ├── gcs-bucket/                  #     simple: gcloud provisioning + cleanup.sh
     ├── gke-dynamic-secret-scaleout/ #     GKE: GCS config drift + node-pool scale-out causing 50% 500s
-    └── google-cloud-permissions-audit/ #  sandbox-boundary checks (metadata lockdown, identity tokens)
+    ├── google-cloud-permissions-audit/ #  sandbox-boundary checks (metadata lockdown, identity tokens)
+    └── sfdc-datalake-analytics/     #     Parquet data lake -> BigQuery + Knowledge Catalog + Conversational Analytics API
 examples/                            # gitignored working directory populated by materialize-examples.sh
 scripts/
 ├── check-shared-infra.sh            # overlays clean & shared files identical to template in materialized examples?

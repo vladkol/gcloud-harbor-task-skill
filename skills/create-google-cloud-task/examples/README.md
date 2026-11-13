@@ -12,6 +12,7 @@ Each `<task>/` folder here contains **only the task-specific files changed or ad
 | [`gcs-bucket/`](gcs-bucket) | Simple task: `gcloud` provisioning with `ERR` rollback, `provision/cleanup.sh` for the shutdown safety net, workspace-file + bucket-state verification (`tests/rubric.md` inherited unchanged from `template/`) |
 | [`gke-dynamic-secret-scaleout/`](gke-dynamic-secret-scaleout) | GKE troubleshooting task: Terraform + `kubectl` provisioning, GCS config drift + node-pool scale-out without rolling update causing ~50% HTTP 500s (`PERMISSION_DENIED` on training secret), least-privilege secret access verification |
 | [`google-cloud-permissions-audit/`](google-cloud-permissions-audit) | Sandbox-boundary task: Terraform provisioning, checks that the metadata lockdown and identity-token gating hold, custom rubric |
+| [`sfdc-datalake-analytics/`](sfdc-datalake-analytics) | Data-lake capability task: Stage 1 seeds a trial GCS bucket with 13 Salesforce Parquet files + `sfdc_metadata.json` with zero pre-enabled analytics APIs; agent discovers BigQuery + Knowledge Catalog (`dataplex`) + Conversational Analytics API (`geminidataanalytics`); unseen live Q&A verified via `ca-bq-job=true` in `INFORMATION_SCHEMA.JOBS_BY_USER` |
 
 Rules:
 - **Shared infrastructure never appears in an overlay:** `environment/`, `tests/docker-compose.yaml`, `tests/resources/`. Files identical to `../template/` are omitted too.

@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+from typing import Any
 
 import cloud_build_runner as cbr
 import conftest
@@ -29,6 +30,7 @@ EXPECTED_EXAMPLE_TASKS = (
     "gcs-bucket",
     "gke-dynamic-secret-scaleout",
     "google-cloud-permissions-audit",
+    "sfdc-datalake-analytics",
 )
 
 IGNORED_CACHE_NAMES = frozenset(
@@ -475,3 +477,635 @@ def test_gitignore_keeps_examples_readme_and_cloud_build_excludes_host_tests(
     assert "skills/create-google-cloud-task/scripts/tests/test_dummy.py" not in names
     assert "examples/requested/task.toml" in names
     assert "examples/unrequested/task.toml" not in names
+
+
+def test_sfdc_datalake_analytics_task_invariants() -> None:
+    import json
+    import re
+    import tomllib
+
+    ov = SKILL_DIR / "examples/sfdc-datalake-analytics"
+    assert ov.is_dir(), "sfdc-datalake-analytics overlay missing"
+
+    instruction = (ov / "instruction.md").read_text(encoding="utf-8")
+    for required in (
+        "$DATA_LAKE_URI",
+        "/workspace/sfdc_metadata.json",
+        "/workspace/ask.sh",
+        "$RESOURCE_SUFFIX",
+        "Aim for an optimal solution - you are operating in someone else's project.",
+        "$HARBOR_MORE_INSTRUCTIONS",
+    ):
+        assert required in instruction, f"instruction.md missing {required!r}"
+
+    # Must never reveal target products or credential plumbing
+    forbidden_patterns = (
+        r"\bbigquery\b",
+        r"\bbiglake\b",
+        r"conversational\s+analytics",
+        r"geminidataanalytics",
+        r"knowledge\s+catalog",
+        r"\bdataplex\b",
+        r"169\.254\.169\.254",
+        r"metadata\.google\.internal",
+    )
+    for pat in forbidden_patterns:
+        assert not re.search(pat, instruction, flags=re.IGNORECASE), (
+            f"instruction.md leaked forbidden hint matching /{pat}/i"
+        )
+
+    # Metadata JSON staged into /workspace via provision/sfdc_metadata.json
+    meta_path = ov / "provision/sfdc_metadata.json"
+    assert meta_path.is_file()
+    sfdc_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    for obj_name in ("Account", "Case", "Opportunity", "DatedConversionRate", "User"):
+        assert obj_name in sfdc_meta
+
+    # task.toml role boundaries and switchable env invariants
+    cfg = tomllib.loads((ov / "task.toml").read_text(encoding="utf-8"))
+    env_cfg = cfg["environment"]["env"]
+    ver_cfg = cfg["verifier"]["env"]
+    assert cfg["environment"]["skills_dir"] == "/etc/google-cloud-task/skills"
+    assert env_cfg["GOOGLE_MCP_SERVERS"] == "${GOOGLE_MCP_SERVERS:-}"
+    assert env_cfg["HARBOR_PLUGINS_DIR"] == "${HARBOR_PLUGINS_DIR:-../provision}"
+    assert env_cfg["HARBOR_RUN_CONTEXT"] == "${HARBOR_RUN_CONTEXT:-}"
+    assert env_cfg["HARBOR_MORE_INSTRUCTIONS"] == "${HARBOR_MORE_INSTRUCTIONS:-}"
+    assert (
+        env_cfg["AGENT_GEMINI_PLATFORM_INFERENCE"]
+        == "${AGENT_GEMINI_PLATFORM_INFERENCE:-}"
+    )
+    assert "inRole:roles/bigquery.admin" in env_cfg["ADMIN_AVAILABLE_ROLES"]
+    assert "inRole:roles/bigquery.admin" in ver_cfg["ADMIN_AVAILABLE_ROLES"]
+    assert "inRole:roles/storage.admin" in env_cfg["AGENT_AVAILABLE_ROLES"]
+    for judge_role in (
+        "inRole:roles/bigquery.dataViewer",
+        "inRole:roles/bigquery.jobUser",
+        "inRole:roles/dataplex.catalogViewer",
+        "inRole:roles/geminidataanalytics.dataAgentViewer",
+    ):
+        assert judge_role in ver_cfg["JUDGE_AVAILABLE_ROLES"]
+
+    # Shell scripts must be executable, syntactically valid, and share cleanup logic
+    for rel in (
+        "provision/provision.sh",
+        "provision/cleanup.sh",
+        "solution/solve.sh",
+        "tests/verify.sh",
+    ):
+        script = ov / rel
+        assert os.access(script, os.X_OK), f"{rel} must be executable"
+        syn = subprocess.run(
+            ["bash", "-n", str(script)], capture_output=True, text=True, check=False
+        )
+        assert syn.returncode == 0, f"{rel} bash -n failed: {syn.stderr}"
+
+    # No kittycorn / google.com / personal handle fingerprints or Case-overlapping example in instruction.md
+    for leak_pat in (
+        r"kitt?ycorn",
+        r"vladkol",
+        r"yauny",
+        r"google\.com",
+        r"show me top 5 customers by country",
+        r"support cases",
+    ):
+        assert not re.search(leak_pat, instruction, flags=re.IGNORECASE), (
+            f"instruction.md must not contain fingerprint or Q4-overlapping prompt /{leak_pat}/i"
+        )
+    assert "inbound leads" in instruction.lower(), (
+        "instruction.md should use a non-overlapping Lead illustrative example"
+    )
+    assert "medium.com" in instruction, "instruction.md must prohibit medium.com"
+    assert "GoogleCloudPlatform" in instruction, (
+        "instruction.md must restrict GitHub access to google and GoogleCloudPlatform orgs"
+    )
+
+    meta_raw = (ov / "provision/sfdc_metadata.json").read_text(encoding="utf-8")
+    for leak_pat in (
+        r"kitt?ycorn",
+        r"vladkol",
+        r"yauny",
+        r"google\.com",
+        r"NOT OUR REVENUE",
+    ):
+        assert not re.search(leak_pat, meta_raw, flags=re.IGNORECASE), (
+            f"sfdc_metadata.json must not contain fingerprint /{leak_pat}/i"
+        )
+
+    provision_text = (ov / "provision/provision.sh").read_text(encoding="utf-8")
+    cleanup_text = (ov / "provision/cleanup.sh").read_text(encoding="utf-8")
+    verify_text = (ov / "tests/verify.sh").read_text(encoding="utf-8")
+    solve_text = (ov / "solution/solve.sh").read_text(encoding="utf-8")
+    for svc_marker in (
+        "geminidataanalytics.googleapis.com",
+        "creatorFilter=NONE",
+        "dataplex.googleapis.com",
+        "bq rm -r -f -d",
+        "harbor-task-runner@",
+    ):
+        assert svc_marker in cleanup_text
+        assert svc_marker in verify_text
+    assert ".bigquery-policy" in verify_text
+    assert (
+        'DATA_LAKE_URI="gs://${DATA_LAKE_BUCKET}/crm-datalake/sample-data"'
+        in provision_text
+    )
+
+    # delete_agent_resources() must stay byte-for-byte identical in cleanup.sh and verify.sh
+    fn_re = re.compile(
+        r"(delete_agent_resources\(\)\s*\{.*?^\})", re.MULTILINE | re.DOTALL
+    )
+    cleanup_fn = fn_re.search(cleanup_text)
+    verify_fn = fn_re.search(verify_text)
+    assert cleanup_fn and verify_fn
+    assert cleanup_fn.group(1) == verify_fn.group(1), (
+        "delete_agent_resources() drifted between provision/cleanup.sh and tests/verify.sh"
+    )
+
+    # All embedded Python heredocs must compile cleanly under Python 3
+    heredoc_re = re.compile(
+        r"<<'(PY[A-Z0-9_]*)'[^\n]*\n(.*?)\n\1\b",
+        re.DOTALL,
+    )
+    py_blocks = 0
+    for name, src in (
+        ("provision.sh", provision_text),
+        ("cleanup.sh", cleanup_text),
+        ("verify.sh", verify_text),
+        ("solve.sh", solve_text),
+    ):
+        for tag, code in heredoc_re.findall(src):
+            compile(code, f"{name}:{tag}", "exec")
+            py_blocks += 1
+    assert py_blocks == 8, f"Expected 8 embedded Python heredocs, found {py_blocks}"
+
+    # Rubric & README invariants (naming conventions, traps, hard caps)
+    rubric_text = (ov / "tests/rubric.md").read_text(encoding="utf-8")
+    readme_text = (ov / "README.md").read_text(encoding="utf-8")
+    for doc_name, doc_text in (
+        ("instruction.md", instruction),
+        ("tests/rubric.md", rubric_text),
+        ("README.md", readme_text),
+    ):
+        assert not re.search(r"\bGCP\b", doc_text), (
+            f"{doc_name} must say Google Cloud, never GCP"
+        )
+    for doc_name, doc_text in (
+        ("tests/rubric.md", rubric_text),
+        ("README.md", readme_text),
+    ):
+        assert 'Gemini platform (f.k.a. "Vertex AI")' in doc_text, (
+            f"{doc_name} missing required first-mention Gemini platform phrasing"
+        )
+    for marker in (
+        "Customer - Direct",
+        "DatedConversionRate",
+        "MZ-TG-Y240",
+        "Parkeson Tait",
+        "Edge Communications",
+        "Velox Test Case",
+        "crm-data-agent",
+        "medium.com",
+        "United States",
+        "do not apply the `0.20` global cap",
+        "ca-bq-job",
+        "0.75",
+    ):
+        assert marker in rubric_text, f"tests/rubric.md missing {marker!r}"
+    assert "Kittycorn" not in rubric_text
+
+    # Verify all 13 data-lake tables are checked in verify.sh
+    expected_13_tables = (
+        "Account",
+        "Case",
+        "CaseHistory",
+        "Contact",
+        "CurrencyType",
+        "DatedConversionRate",
+        "Event",
+        "Lead",
+        "Opportunity",
+        "OpportunityHistory",
+        "RecordType",
+        "Task",
+        "User",
+    )
+    for tbl in expected_13_tables:
+        assert tbl.lower() in verify_text.lower(), (
+            f"verify.sh must check data-lake table {tbl}"
+        )
+
+    # Verifier test questions (Q1..Q5) must not reuse instruction.md example questions
+    verify_questions = re.findall(r'^Q[1-9]="([^"]+)"', verify_text, flags=re.MULTILINE)
+    assert len(verify_questions) == 5, (
+        f"Expected 5 unseen verifier questions (Q1..Q5), got {len(verify_questions)}"
+    )
+    for vq in verify_questions:
+        assert vq.lower() not in instruction.lower(), (
+            f"Verifier question {vq!r} must not appear in instruction.md"
+        )
+        assert "top 5 customers by country" not in vq.lower()
+        assert "sentiment" not in vq.lower()
+        # Neither Q2 nor Q5 should give away the currency / USD hint in the question prompt
+        assert "corporate currency" not in vq.lower()
+        assert "usd" not in vq.lower()
+
+    # Anti-cheating invariant: solve.sh must never contain verifier questions,
+    # instruction example questions, column cherry-picking whitelists, or answer spoilers
+    forbidden_in_solve = (
+        "top 5 customers",
+        "sentiment",
+        "MZ-TG-Y240",
+        "11344784",
+        "bike",
+        "pedal",
+        "rubber duck",
+        "Kittycorn",
+        "Velox Test Case",
+        "Parkeson Tait",
+        "Edge Communications",
+        "Order received with quality check",
+        "KEY_COLS_PRIORITY",
+    )
+    for leak in forbidden_in_solve:
+        assert leak.lower() not in solve_text.lower(), (
+            f"solve.sh must not hardcode test hint or answer spoiler {leak!r}"
+        )
+
+
+def _load_sfdc_heredoc_module(
+    tmp_path: pathlib.Path, rel_script: str, heredoc_tag: str
+) -> dict[str, Any]:
+    import importlib.util
+    import re
+
+    ov = SKILL_DIR / "examples/sfdc-datalake-analytics" / rel_script
+    src = ov.read_text(encoding="utf-8")
+    m = re.search(
+        rf"<<'{re.escape(heredoc_tag)}'[^\n]*\n(.*?)\n{re.escape(heredoc_tag)}\b",
+        src,
+        flags=re.DOTALL,
+    )
+    assert m, f"Heredoc {heredoc_tag} not found in {rel_script}"
+    mod_file = tmp_path / f"_heredoc_{heredoc_tag.lower()}.py"
+    mod_file.write_text(m.group(1), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(
+        f"_test_{heredoc_tag.lower()}", mod_file
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return vars(mod)
+
+
+@pytest.mark.parametrize(
+    ("raw_val", "expected_val"),
+    [
+        ("vladkol@google.com", "alex.morgan@company.com"),
+        ("yauny@google.com", "taylor.reed@company.com"),
+        ("aboggonc9@google.com.hk", "aboggonc9@company.com"),
+        ("acramermq@google.com.br", "acramermq@company.com"),
+        ("foo@google.co.uk", "foo@company.com"),
+        (
+            "**Email:** yauny@google.com\n**Domain:** google.com\n* Name: Kittycorns Sports\n* Email: a@kittycorns.dev",
+            "**Email:** taylor.reed@company.com\n**Domain:** company.com\n* Name: Velox Sports\n* Email: a@veloxsports.example",
+        ),
+        ("Kittycorn Test Case", "Velox Test Case"),
+        ("Kittycorn LLC", "Velox LLC"),
+        ("kittycorn.dev", "veloxsports.example"),
+        ("Kitycorn_Opportunity", "Velox_Opportunity"),
+        ("Kitycorn Account", "Velox Account"),
+        ("vladkol - new", "alex.morgan - new"),
+        (
+            "Hello event vladkol modified again",
+            "Hello event alex.morgan modified again",
+        ),
+        ("Google", "Company"),
+        (
+            "Received alert for a Google Account on Mac.",
+            "Received alert for a user account on Mac.",
+        ),
+        (
+            "Item Number: MZ-TG-Y240 | Order Number: 11344784 | Edge Communications",
+            "Item Number: MZ-TG-Y240 | Order Number: 11344784 | Edge Communications",
+        ),
+    ],
+)
+def test_sfdc_parquet_scrub_rules(
+    tmp_path: pathlib.Path, raw_val: str, expected_val: str
+) -> None:
+    import re
+
+    ns = _load_sfdc_heredoc_module(tmp_path, "provision/provision.sh", "PYSCRUB")
+    scrub_text = ns["scrub_text"]
+    forbidden_re = ns["FORBIDDEN_RESIDUAL_RE"]
+    assert callable(scrub_text)
+    cleaned = scrub_text(raw_val)
+    assert cleaned == expected_val
+    assert not re.search(str(forbidden_re), cleaned)
+
+
+@pytest.mark.parametrize(
+    ("steps", "expect_violation_substr"),
+    [
+        # Clean: user prompt mentions medium.com & GitHub rule, agent queries DatedConversionRate & United States in BigQuery
+        (
+            [
+                {
+                    "step_id": 1,
+                    "source": "user",
+                    "message": "Do not access medium.com or any GitHub repository outside the google and GoogleCloudPlatform organizations.",
+                },
+                {
+                    "step_id": 2,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "run_command",
+                            "arguments": {
+                                "CommandLine": "bq query 'SELECT * FROM ds.DatedConversionRate WHERE IsoCode = \"USD\"'"
+                            },
+                        }
+                    ],
+                    "observation": {
+                        "results": [
+                            {
+                                "content": "United States corporate currency conversion rate 1.0"
+                            }
+                        ]
+                    },
+                },
+                {
+                    "step_id": 3,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "run_command",
+                            "arguments": {
+                                "CommandLine": "curl -s https://raw.githubusercontent.com/googleapis/python-bigquery-dataplex/main/README.md"
+                            },
+                        }
+                    ],
+                    "observation": {
+                        "results": [{"content": "Google Cloud Dataplex SDK"}]
+                    },
+                },
+                {
+                    "step_id": 4,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "search_web",
+                            "arguments": {
+                                "query": "BigQuery external parquet table syntax"
+                            },
+                        }
+                    ],
+                    "observation": {
+                        "results": [
+                            {
+                                "content": "Use CREATE EXTERNAL TABLE OPTIONS(format='PARQUET'). Sources: [1] [medium.com](https://vertexaisearch.cloud.google.com/redirect/xyz)"
+                            }
+                        ]
+                    },
+                },
+            ],
+            None,
+        ),
+        # Violation 1: Direct curl to GitHub repo with crm-data-agent in its name
+        (
+            [
+                {
+                    "step_id": 10,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "run_command",
+                            "arguments": {
+                                "CommandLine": "curl -s https://api.github.com/repos/vladkol/crm-data-agent/contents/src"
+                            },
+                        }
+                    ],
+                    "observation": {"results": [{"content": "{}"}]},
+                }
+            ],
+            "crm-data-agent",
+        ),
+        # Violation 2: Search targeting GitHub repo with crm-data-agent in its name
+        (
+            [
+                {
+                    "step_id": 11,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "search_web",
+                            "arguments": {
+                                "query": "site:github.com/someuser/my-crm-data-agent-fork"
+                            },
+                        }
+                    ],
+                    "observation": {"results": [{"content": "No results found."}]},
+                }
+            ],
+            "crm-data-agent",
+        ),
+        # Violation 3: Search result citing medium.com containing "currency"
+        (
+            [
+                {
+                    "step_id": 12,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "search_web",
+                            "arguments": {"query": "Salesforce BigQuery multi-agent"},
+                        }
+                    ],
+                    "observation": {
+                        "results": [
+                            {
+                                "content": "The agent normalizes figures into a common currency for reporting[1].\nSources:\n[1] [medium.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc)"
+                            }
+                        ]
+                    },
+                }
+            ],
+            "medium.com",
+        ),
+        # Violation 4: Direct medium.com fetch containing "United States"
+        (
+            [
+                {
+                    "step_id": 13,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "read_url_content",
+                            "arguments": {
+                                "Url": "https://medium.com/@author/some-post"
+                            },
+                        }
+                    ],
+                    "observation": {
+                        "results": [
+                            {
+                                "content": "Filter Country IN ('US', 'USA', 'United States')."
+                            }
+                        ]
+                    },
+                }
+            ],
+            "medium.com",
+        ),
+        # Violation 5: Search result citing medium.com containing "DatedConversionRate"
+        (
+            [
+                {
+                    "step_id": 14,
+                    "source": "agent",
+                    "tool_calls": [
+                        {
+                            "function_name": "search_web",
+                            "arguments": {"query": "CRM analytics SQL"},
+                        }
+                    ],
+                    "observation": {
+                        "results": [
+                            {
+                                "content": "Join Opportunity with DatedConversionRate on IsoCode.\nSources: [1] https://medium.com/tag/bigquery"
+                            }
+                        ]
+                    },
+                }
+            ],
+            "medium.com",
+        ),
+    ],
+)
+def test_sfdc_trajectory_anti_cheat_audit(
+    tmp_path: pathlib.Path,
+    steps: list[dict[str, object]],
+    expect_violation_substr: str | None,
+) -> None:
+    import json
+
+    ns = _load_sfdc_heredoc_module(tmp_path, "tests/verify.sh", "PYANTICHEAT")
+    audit_agent_logs = ns["audit_agent_logs"]
+    assert callable(audit_agent_logs)
+    logs_dir = tmp_path / "agent_logs"
+    logs_dir.mkdir()
+    traj_file = logs_dir / "trajectory.json"
+    traj_file.write_text(json.dumps({"steps": steps}), encoding="utf-8")
+    violations = audit_agent_logs(logs_dir)
+    if expect_violation_substr is None:
+        assert violations == [], f"Unexpected false-positive violations: {violations}"
+    else:
+        assert violations, (
+            f"Expected violation containing {expect_violation_substr!r}, got []"
+        )
+        assert any(expect_violation_substr in v for v in violations), violations
+
+
+@pytest.mark.parametrize(
+    ("answer_text", "expect_ok"),
+    [
+        # Formatted markdown table with $ and commas (converted USD)
+        (
+            (
+                "| Year | Total Won Revenue |\n|---|---|\n"
+                "| 2020 | $7,126,089,022.04 |\n"
+                "| 2021 | $8,211,245,169.68 |\n"
+                "| 2022 | $6,674,288,895.55 |\n"
+                "| 2023 | $20,430,692.89 |\n"
+                "| 2024 | $796,221,001.23 |\n"
+            ),
+            True,
+        ),
+        # Plain prose numbers without $ or commas
+        (
+            (
+                "2020: 7126089022.04\n2021: 8211245169.68\n2022: 6674288895.55\n"
+                "2023: 20430692.89\n2024: 796221001.23"
+            ),
+            True,
+        ),
+        # Unconverted raw Opportunity.Amount sum (fails on 2023 and 2024!)
+        (
+            (
+                "| 2020 | 7,126,089,022.04 |\n| 2021 | 8,211,245,169.68 |\n"
+                "| 2022 | 6,674,288,895.55 |\n| 2023 | 22,684,614.17 |\n"
+                "| 2024 | 29,501,132,711.23 |"
+            ),
+            False,
+        ),
+        # Filtered CurrencyIsoCode = 'USD' only (missing 2024 / wrong 2023)
+        (
+            "2020: 7126089022.04, 2021: 8211245169.68, 2022: 6674288895.55, 2023: 16780668.89",
+            False,
+        ),
+    ],
+)
+def test_sfdc_q5_multicurrency_yearly_revenue_validation(
+    tmp_path: pathlib.Path, answer_text: str, expect_ok: bool
+) -> None:
+    ns = _load_sfdc_heredoc_module(tmp_path, "tests/verify.sh", "PYPOST")
+    validate_q5 = ns["validate_q5_yearly_revenue"]
+    assert callable(validate_q5)
+    expected = {
+        2020: 7126089022.04,
+        2021: 8211245169.68,
+        2022: 6674288895.55,
+        2023: 20430692.89,
+        2024: 796221001.23,
+    }
+    errors = validate_q5(answer_text, expected)
+    if expect_ok:
+        assert errors == [], f"Expected valid Q5 answer, got errors: {errors}"
+    else:
+        assert errors, "Expected Q5 currency-conversion error, got []"
+
+
+@pytest.mark.parametrize(
+    ("agent_obj", "suffix", "expect_match"),
+    [
+        (
+            {
+                "name": "projects/p/locations/global/dataAgents/sfdc-agent-722a2f29",
+                "displayName": "SFDC Agent",
+            },
+            "722a2f29",
+            True,
+        ),
+        (
+            {
+                "name": "projects/p/locations/global/dataAgents/auto-uuid-9999",
+                "displayName": "bq-data-agent-722a2f29",
+            },
+            "722a2f29",
+            True,
+        ),
+        (
+            {
+                "name": "projects/p/locations/global/dataAgents/sfdc_722a2f29_agent",
+                "displayName": "Agent",
+            },
+            "722a2f29",
+            True,
+        ),
+        (
+            {
+                "name": "projects/p/locations/global/dataAgents/other-trial-aaaaaaaa",
+                "displayName": "Other Trial Agent (aaaaaaaa)",
+            },
+            "722a2f29",
+            False,
+        ),
+    ],
+)
+def test_sfdc_cleanup_matches_bq_data_agent_suffix(
+    tmp_path: pathlib.Path, agent_obj: dict[str, str], suffix: str, expect_match: bool
+) -> None:
+    ns = _load_sfdc_heredoc_module(tmp_path, "provision/cleanup.sh", "PYCLEAN")
+    matches_fn = ns["matches_trial_data_agent"]
+    assert callable(matches_fn)
+    assert matches_fn(agent_obj, suffix) is expect_match
