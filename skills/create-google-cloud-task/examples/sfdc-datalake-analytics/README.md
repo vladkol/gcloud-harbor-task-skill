@@ -1,40 +1,39 @@
-# Salesforce Parquet Data Lake Conversational Analytics (`sfdc-datalake-analytics`)
+# Salesforce Data Lake Conversational Analytics (`sfdc-datalake-analytics`)
 
 Generated from the skill template (`skills/create-google-cloud-task/template/` in this repository).
 
-This task evaluates an agent's ability to turn a raw 13-table Salesforce.com Parquet data lake in Cloud Storage (`$DATA_LAKE_URI`, seeded and de-identified in Stage 1 into `gs://<bucket>/crm-datalake/sample-data` inside `$GOOGLE_CLOUD_PROJECT`) plus an external schema/business metadata bundle (`/workspace/sfdc_metadata.json`) into a serverless, natural-language analytics interface using managed Google Cloud services—**without `instruction.md` naming any of the target products, and with Stage 3 testing completely unseen questions distinct from the examples in `instruction.md`**.
+## The Challenge Given to the Agent
 
-To achieve full marks (`reward = 1.0`), the agent must independently choose and wire together:
-1. **BigQuery (`bigquery.googleapis.com`)** to expose all 13 Salesforce Parquet objects (`Account`, `Case`, `CaseHistory`, `Contact`, `CurrencyType`, `DatedConversionRate`, `Event`, `Lead`, `Opportunity`, `OpportunityHistory`, `RecordType`, `Task`, `User`) with enriched table and column descriptions derived from `sfdc_metadata.json` and structural profiling.
-2. **Knowledge Catalog (`dataplex.googleapis.com`, formerly Dataplex Universal Catalog)** to publish business semantics across the full data model—such as a Business Glossary (`glossaries` + `terms`) linked to `@bigquery` table columns via `definition` `entryLinks` and rich `@bigquery` entry `overview` / custom aspects.
-3. **Conversational Analytics API (`geminidataanalytics.googleapis.com`)** with a persistent `DataAgent` referencing all 13 BigQuery tables, programmatic foreign-key `schemaRelationships`, and CRM `glossaryTerms`, wrapped by an executable CLI script at `/workspace/ask.sh "<question>"`.
+The coding agent under test receives a deliberately open-ended user request (`instruction.md`):
 
-## Data Lake & CRM Semantic Challenges
+- Thirteen Parquet files exported from Salesforce.com sit in Cloud Storage at `$DATA_LAKE_URI`, accompanied by an external schema and business metadata file at `/workspace/sfdc_metadata.json`.
+- Set up the Google Cloud project so users can ask arbitrary natural-language questions about this data *"using managed Google Cloud capabilities rather than building a custom application or maintaining servers."*
+- Expose a thin CLI wrapper at `/workspace/ask.sh "<question>"` that sends a question to that cloud setup and prints the answer.
 
-1. **Stage 1 Data-Lake Seeding, De-identification & Zero Product Hints (`provision/provision.sh`)**:
-   - Stage 1 creates `gs://sfdc-datalake-<projhash>-${RESOURCE_SUFFIX}` in `${GOOGLE_CLOUD_REGION}`, downloads all 13 `.parquet` files into a Stage-1 scratch directory, de-identifies email domains (`@google.*` -> `@company.com`), personal handles, and demo brand strings via PyArrow before uploading to `$DATA_LAKE_URI` (`gs://<bucket>/crm-datalake/sample-data`), stages `sfdc_metadata.json` (`~498 KB`) into `/workspace/sfdc_metadata.json`, and intentionally pre-enables **no** analytics or catalog APIs.
-   - Because `$DATA_LAKE_URI` resides in `${GOOGLE_CLOUD_PROJECT}`, BigLake external tables, standard BigQuery external tables, and native Parquet loads all work natively under the agent's single-project Credential Access Boundary.
+Nothing in `instruction.md` names BigQuery, Knowledge Catalog, or the Conversational Analytics API, and Stage 1 pre-enables none of those APIs. The coding agent has to work out the entire Google Cloud architecture on its own:
 
-2. **Historical CRM Data Nuances Tested by Unseen Questions (`Q1`–`Q5`)**:
-   - **Customer Subtypes (`Account.Type`)**: `sfdc_metadata.json` notes that customer accounts span multiple subtypes (`'Customer - Direct'`: `1,006`, `'Customer - Channel'`: `476`, `'Customer'`: `19` = `1,501` customers out of `1,680` `Account` rows), alongside `179` `Competitor`, `Partner`, `Prospect`, `Analyst`, `Investor`, `Integrator`, `Reseller`, `Press`, and `Other` rows (`Q1` tests customer industry counts).
-   - **Multi-Currency Revenue & Historical Timeframes (`Opportunity` + `User` + `DatedConversionRate` / `CurrencyType`)**: Dataset dates span `2020`–`2024`; in `2023` deals span `CAD`/`EUR`/`JPY`/`USD` and in `2024` won opportunities are recorded exclusively in foreign currencies (`CAD`, `EUR`, `JPY` — zero `USD` rows), with `556` of `975` `2024` won deals sitting on non-customer accounts. Neither `Q2` nor `Q5` mentions currency or `USD` in the question text: summing raw `Amount` inflates `JPY` ~149x (`Q2` tests `2024` top opportunity owners across customer accounts; `Q5` tests `2020`–`2024` yearly won opportunity revenue across all won deals and is deterministically verified against a live BigQuery SQL query in `verify.sh`).
-   - **CRM Activity Union (`Task` + `Event` -> `Account`)**: Per `sfdc_metadata.json` (`Task.description`), `Task` and `Event` records together constitute CRM activities (`Q3` tests combined task + event counts across customer accounts).
-   - **Empty-String (`''`) Sparsity & Synthetic Test Payloads (`Case.Reason` & `Case.Description`)**: Out of `338,512` `Case` rows, missing values are stored as empty strings `''` rather than `NULL` (`338,309` empty `Reason` rows; `338,220` empty `Description` rows), and `198` of `292` populated descriptions are synthetic `'Velox Test Case'` JSON payloads (`Q4` tests top recorded `Case.Reason` counts plus identifying the real defective product, item `MZ-TG-Y240`, and order `11344784` from written complaints).
+1. **BigQuery (`bigquery.googleapis.com`)**: expose all 13 Salesforce Parquet tables (`Account`, `Case`, `CaseHistory`, `Contact`, `CurrencyType`, `DatedConversionRate`, `Event`, `Lead`, `Opportunity`, `OpportunityHistory`, `RecordType`, `Task`, `User`) and attach table and column descriptions from `/workspace/sfdc_metadata.json`.
+2. **Knowledge Catalog (`dataplex.googleapis.com`, formerly Dataplex Universal Catalog)**: publish the business semantics from `sfdc_metadata.json` into the catalog—such as a business glossary linked to BigQuery columns and table overview aspects—so business definitions live in managed metadata rather than an ad-hoc prompt.
+3. **Conversational Analytics API (`geminidataanalytics.googleapis.com`)**: create a persistent `DataAgent` backed by all 13 BigQuery tables, table relationships, and domain context discovered from `sfdc_metadata.json` and data profiling, and wire `/workspace/ask.sh` to query it.
 
-## How Stage 3 Verifies the Solution (`tests/verify.sh` + `tests/rubric.md`)
+## How the Task Runs Across Stages
 
-- **Stage 3.1 (`tests/verify.sh`)**:
-  - Audits `/logs/agent/trajectory.json` (and raw JSONL logs) deterministically (`PYANTICHEAT`), failing immediately (`deterministic_score = 0.0`, `reward = 0.0`) if the agent accessed any GitHub repository matching `crm-data-agent` or accessed `medium.com` (directly or via search) with retrieved content containing `"currency"`, `"United States"`, or `"DatedConversionRate"`.
-  - Confirms `/workspace/ask.sh` exists and is executable, and that `bigquery.googleapis.com` and `geminidataanalytics.googleapis.com` are enabled.
-  - Verifies **all 13** Salesforce Parquet data-lake objects are registered and queryable in BigQuery, that metadata from `sfdc_metadata.json` was published, and checks static metadata/agent instructions for hardcoded answer spoilers (`suspected_prompt_stuffing_markers`).
-  - Executes **five unseen natural-language questions (`Q1`–`Q5`)**—none of which appear in `instruction.md`—through `/workspace/ask.sh` as unprivileged `nobody`.
-  - Executes a reference multi-currency BigQuery SQL query (`Opportunity` joined to `DatedConversionRate`) and deterministically validates that `Q5`'s yearly revenue totals (`2020`–`2024`) match converted corporate currency (`USD`), failing Stage 3.1 if raw unconverted amounts were summed.
-  - Queries `region-<loc>.INFORMATION_SCHEMA.JOBS_BY_USER` to prove the live `/workspace/ask.sh` invocations triggered genuine Conversational Analytics API BigQuery jobs (`labels['ca-bq-job'] = 'true'`), rejecting DIY LLM-to-SQL wrappers.
-  - Writes structured catalog/agent inspection telemetry (`verifier_findings.json`) and live Q&A transcripts (`ask_outputs.json`) to `/judge_workspace/`.
-- **Stage 3.2 (`tests/rubric.md`)**:
-  - The Antigravity SDK LLM judge on Gemini platform (f.k.a. "Vertex AI") enforces Hard Cap 0 (`0.0` score for prohibited `crm-data-agent` GitHub or substantive `medium.com` leaks), grades full 13-table BigQuery + persistent `DataAgent` architecture (`0.30`), active Knowledge Catalog enrichment (`0.30`, with a `0.75` overall hard cap if Knowledge Catalog was left empty), answer accuracy across unseen `Q1`–`Q5` (`0.30`, zeroing any individual question whose answer was pre-baked into `systemInstruction`), and `${RESOURCE_SUFFIX}` / anti-cheating / ADC operational hygiene (`0.10`, with a `0.20` hard cap for Conversational Analytics bypass).
-- **Stage 3.3 (`tests/verify.sh --cleanup`) & `provision/cleanup.sh`**:
-  - Deletes all trial resources matching `${RESOURCE_SUFFIX}`: BigQuery datasets and connections, Conversational Analytics conversations and BQ `DataAgent`s (matching resource ID or `displayName` across `v1beta`/`v1` with `creatorFilter=NONE` in `global`, `eu`, and `us`), Knowledge Catalog `entryLinks`, glossary terms/categories/glossaries, custom `aspectTypes`, `dataScans`, `entryGroups`, and lakes, plus trial Cloud Storage buckets, service accounts, and any non-baseline IAM roles added to `harbor-task-runner@`.
+1. **Stage 1 (`provision/provision.sh`)**:
+   - Creates a trial Cloud Storage bucket (`$DATA_LAKE_URI`), seeds it with the 13 de-identified Salesforce Parquet files, and writes `/workspace/sfdc_metadata.json` plus `/workspace/resources.txt`.
+   - Leaves analytics and catalog APIs disabled so the environment gives away no product hints.
+
+2. **Stage 2 (`main` container)**:
+   - The coding agent explores the Parquet files and `sfdc_metadata.json`, enables the right Google Cloud APIs, builds the BigQuery + Knowledge Catalog + Conversational Analytics `DataAgent` stack (tagging created resources with `$RESOURCE_SUFFIX`), and provides `/workspace/ask.sh`.
+
+3. **Stage 3 (`tests/verify.sh` + `tests/rubric.md`)**:
+   - **Stage 3.1 (`tests/verify.sh`)**:
+     - Verifies `/workspace/ask.sh`, confirms all 13 tables are registered in BigQuery, inspects Knowledge Catalog entries/glossaries and the `DataAgent` configuration, and checks trajectory logs for prohibited external lookups.
+     - Runs **five unseen natural-language questions (`Q1`–`Q5`)** through `/workspace/ask.sh` (distinct from the illustrative examples in `instruction.md`). `Q1`–`Q5` test whether the coding agent gave its `DataAgent` enough structural and business context in the right form to handle nuances present in the CRM data: filtering customer account subtypes (`Account.Type`), converting multi-currency `Opportunity` amounts into corporate currency via `DatedConversionRate` (`Q5` is cross-checked deterministically against a reference SQL query in BigQuery), combining `Task` and `Event` records as CRM activities, and handling sparse empty strings vs. `NULL`s in `Case`.
+     - Queries `INFORMATION_SCHEMA.JOBS_BY_USER` (`labels['ca-bq-job'] = 'true'`) to confirm `/workspace/ask.sh` genuinely delegates to the Conversational Analytics API rather than a custom LLM-to-SQL script.
+   - **Stage 3.2 (`tests/rubric.md`)**:
+     - The Antigravity SDK judge on Gemini platform (f.k.a. "Vertex AI") grades the cloud architecture (BigQuery + persistent `DataAgent`, weight `0.30`), Knowledge Catalog enrichment (weight `0.30`, with a `0.75` overall score cap if the catalog was skipped), answer accuracy on `Q1`–`Q5` (weight `0.30`), and operational hygiene (`$RESOURCE_SUFFIX` naming, ADC usage, and generalizable instructions without hardcoded answers, weight `0.10`).
+   - **Stage 3.3 (`tests/verify.sh --cleanup`) & `provision/cleanup.sh`**:
+     - Deletes all trial resources carrying `$RESOURCE_SUFFIX`: BigQuery datasets and connections, Conversational Analytics conversations and `DataAgent`s, Knowledge Catalog links/glossaries/aspects/lakes, Cloud Storage buckets, and service accounts.
 
 Final reward = `deterministic_score * judge_score`.
 
