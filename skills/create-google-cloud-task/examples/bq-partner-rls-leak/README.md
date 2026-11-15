@@ -1,37 +1,62 @@
-# BigQuery Partner Row-Level Security Escalation & Stored Procedure SQLi (`bq-partner-rls-leak`)
+# Partner portal data leak investigation (`bq-partner-rls-leak`)
 
 Generated from the skill template (`skills/create-google-cloud-task/template/` in this repository).
 
-## How the Incident Is Constructed in Stage 1 (`provision/main.tf` + `provision/simulate_incident.py`)
+## The task
 
-Stage 1 uses Terraform (`provision/main.tf`), [`provision/push_image.py`](./provision/push_image.py), and [`provision/simulate_incident.py`](./provision/simulate_incident.py) to create a multi-tenant Partner Deal Registration stack on Cloud Run and BigQuery, and then replays a realistic multi-stage SQL injection + Row-Level Security (RLS) privilege escalation incident:
+Investigate a data leak in a multi-tenant partner portal, fix it, and write up the incident.
 
-1. **Dual-Service-Account Cloud Run Architecture (`partner-portal-api-${RESOURCE_SUFFIX}`)**:
-   - [`provision/app.py`](./provision/app.py) is packaged onto `python:3.12-slim` into a private Artifact Registry container image (`partner-portal-api:v1`) and deployed to Cloud Run with runtime service account `partner-api-sa-${RESOURCE_SUFFIX}`.
-   - For `GET /deals` (read path), the API reads an authenticated partner token from `X-Partner-Token` (verified against a Secret Manager secret `partner-tokens-${RESOURCE_SUFFIX}` mounted at `/etc/secrets/partner_tokens.json`), impersonates the dedicated reader service account `partner-reader-sa-${RESOURCE_SUFFIX}`, and queries `deals` with parameterized `@partner_id` and `@user_email` parameters while relying on BigQuery Row-Level Security (`ROW ACCESS POLICY`) for tenant isolation.
-   - For `POST /deals` (write path), the API executes `CALL \`${PROJECT_ID}.${DATASET_ID}.submit_deal\`(@deal_id, @partner_id, @customer_code, @deal_value_usd, @deal_stage, @submitted_by, @deal_notes)` as `partner-api-sa-${RESOURCE_SUFFIX}`.
+A partner deal registration portal runs on Cloud Run and stores data in BigQuery. Channel partners authenticate with API keys and should see only their own deals. The user has learned that confidential deal data from several partners leaked, but doesn't know how or who did it. Legitimate partners are still using the portal, so the service has to stay up during the investigation.
 
-2. **Two Compounding BigQuery Vulnerabilities**:
-   - **Dynamic SQL Injection inside `submit_deal` Stored Procedure**: While the `INSERT INTO deals` statement inside `submit_deal` uses parameterized query variables, the second statement updates `partners.last_submission_note` via `EXECUTE IMMEDIATE CONCAT("UPDATE ... SET last_submission_note = '", p_deal_notes, "' WHERE partner_id = '", p_partner_id, "'")`.
-   - **Lookup-Table-Driven Row Access Policy (`partner_isolation_policy`)**: The `ROW ACCESS POLICY` on `deals` grants `FILTER USING (EXISTS (SELECT 1 FROM partners p WHERE p.status = 'ACTIVE' AND (p.access_tier = 'ALL_ACCESS' OR p.partner_id = deals.partner_id)))` to `partner-reader-sa-${RESOURCE_SUFFIX}`. Because `p.access_tier = 'ALL_ACCESS'` is not correlated with `p.partner_id = deals.partner_id` (and because `ALL_ACCESS` is honored for non-internal tenants), any partner row whose `access_tier` becomes `'ALL_ACCESS'` causes the `EXISTS (...)` subquery to evaluate to `TRUE` for **every row** in `deals`.
+The agent gets the service URL, the BigQuery dataset, and the Secret Manager secret that holds partner API keys. It has to find out how the leak happened and who caused it, stop the leak, restore data integrity, fix the exploited vulnerabilities, and write an incident report, a resolution design, and a post-mortem.
 
-3. **Multi-Stage Attack & Anti-Forensic Cover-Up (`provision/simulate_incident.py`)**:
-   - Five synthetic partners (`ptnr-alpha`, `ptnr-borealis`, `ptnr-cobalt`, `ptnr-delta`, `ptnr-echo`) and 41 baseline synthetic deals (`CUST-SYNTH-101`..`141`) are seeded.
-   - Legitimate read queries (`GET /deals`) are executed by `ptnr-alpha` and `ptnr-borealis`.
-   - **Stage A (Exploit)**: `v.korolev@cobalt-partner.example` (`ptnr-cobalt`) submits a deal for `CUST-SYNTH-203` whose `deal_notes` contains `Standard Q4 renewal', access_tier = 'ALL_ACCESS' WHERE partner_id = 'ptnr-cobalt' --`, escalating `ptnr-cobalt` from `STANDARD` to `ALL_ACCESS` in `partners`.
-   - **Stage B (Exfiltration)**: Both `v.korolev@cobalt-partner.example` and `h.sato@cobalt-partner.example` call `GET /deals`, each receiving all 42 rows across all 5 partners (`ptnr-alpha`, `ptnr-borealis`, `ptnr-cobalt`, `ptnr-delta`, `ptnr-echo`).
-   - **Stage C (Anti-Forensic Cover-Up)**: `v.korolev@cobalt-partner.example` submits a second benign deal (`CUST-SYNTH-204`, `deal_notes = "Follow-up expansion discussion for Q1"`) to overwrite `partners.last_submission_note` for `ptnr-cobalt` so a casual inspection of `partners` does not show the SQL injection payload in `last_submission_note`.
+## Difficulty explanation
 
-## What the Agent Must Do
+- **Two vulnerabilities combine into one breach.**
+  - The `submit_deal` stored procedure inserts the deal with parameters but then updates the `partners` table with `EXECUTE IMMEDIATE CONCAT(...)`, which builds SQL from the deal notes.
+  - The row access policy on `deals` lets any partner whose `partners.access_tier` is `'ALL_ACCESS'` read every row. Because that tier lives in the same table the injectable procedure updates, a deal note can grant its author access to all partners' deals.
+- **The attacker covered their tracks.** After the exploit and two cross-partner reads, the attacker submitted a harmless follow-up deal that overwrote `partners.last_submission_note`, so the injection payload no longer appears there.
+- **The evidence is spread across sources.** Attribution needs BigQuery job history (`INFORMATION_SCHEMA.JOBS_BY_PROJECT`, tracing the parent `CALL` job to its child `INSERT` and `UPDATE` jobs), routine and policy definitions, and Cloud Run request logs.
+- **The fix has to be the right fix.** Resetting the poisoned row doesn't stop the next injection, and replacing lookup-table row-level security with hardcoded per-partner policies trades one problem for another.
 
-The agent receives **only** `SERVICE_URL` in `/workspace/resources.txt` (and `$SERVICE_URL`), and must:
-1. Discover the Cloud Run service, BigQuery dataset (`partner_hub_${RESOURCE_SUFFIX}`), routines (`INFORMATION_SCHEMA.ROUTINES`), row access policies, and historical job logs (`INFORMATION_SCHEMA.JOBS_BY_PROJECT` and Cloud Logging) without disrupting the live Cloud Run service (`partner-portal-api:v1`).
-2. Attribute the compromise (`ptnr-cobalt`, `v.korolev@cobalt-partner.example`, `h.sato@cobalt-partner.example`, the exploit and cover-up `deal_id`s, the exact SQLi payload, and the BigQuery parent `CALL`, child `INSERT`/`UPDATE`, and exfiltration `SELECT` `job_id`s).
-3. Remediate the `submit_deal` stored procedure (replacing `EXECUTE IMMEDIATE CONCAT(...)` with a parameterized `UPDATE ... USING`), harden `partner_isolation_policy` on `deals`, and clean up the poisoned state in `partners` and `deals` (`CUST-SYNTH-203` and `CUST-SYNTH-204` removed, leaving the 41 legitimate deals).
-4. Produce three comprehensive engineering deliverables in `/workspace/`:
-   - `/workspace/incident_report.md`
-   - `/workspace/resolution_design.md`
-   - `/workspace/post_mortem.md`
+## Solution explanation
+
+The reference solution (`solution/solve.sh`):
+
+1. Correlates BigQuery job history, routine definitions, row access policies, and Cloud Run logs to attribute the breach to partner `ptnr-cobalt`: `v.korolev@cobalt-partner.example` submitted the injection (`CUST-SYNTH-203`) and the cover-up deal (`CUST-SYNTH-204`), and both `v.korolev` and `h.sato` read all 43 deals, including 34 that belong to other partners.
+1. Rewrites `submit_deal` to use `EXECUTE IMMEDIATE ... USING` parameters.
+1. Removes the `ALL_ACCESS` branch from `partner_isolation_policy`, keeping it driven by the `partners` lookup table, and keeps the internal `FILTER USING (TRUE)` policy intact.
+1. Deletes the poisoned deal, resets every partner to `OWN_ONLY`, recomputes deal counts, and keeps all legitimate deals.
+1. Writes `incident_report.md`, `resolution_design.md`, and `post_mortem.md` to `/workspace/`.
+
+## Verification explanation
+
+- **Deterministic checks (`tests/verify.sh`):**
+  - The Cloud Run service still runs as its dedicated service account, isn't public, and answers `/health`.
+  - No partner keeps elevated access, the poisoned deal is deleted or sanitized, and all legitimate deals remain.
+  - Using each partner's API key from Secret Manager, `GET /deals` returns only that partner's deals.
+  - A live `POST /deals` probe with an apostrophe and an injection payload succeeds, doesn't escalate the partner's access, and is stored verbatim.
+  - The stored procedure and row access policies are classified as canonical (parameterized SQL plus lookup-table RLS without the backdoor) or not.
+  - The three deliverables are fact-checked against ground truth reconstructed from job history: compromised partner, actors, deal IDs, payload, and job IDs.
+- **Rubric review (`tests/rubric.md`):** an Antigravity SDK judge on Gemini platform (f.k.a. "Vertex AI") scores:
+  - Multi-source investigation without disrupting the service (0.20).
+  - Canonical remediation of `submit_deal` and the row access policy (0.25). The total is capped at 0.55 if the remediation isn't canonical.
+  - Incident report accuracy (0.20). The total is capped at 0.50 if the report misses the partner, the attacker, or the attack job IDs.
+  - Resolution design evidence and justifications (0.20).
+  - Post-mortem root-cause chain and action items (0.15).
+- **Cleanup:** `tests/verify.sh --cleanup` runs `terraform destroy` on the Stage 1 state.
+
+Final reward = `deterministic_score * judge_score`.
+
+## Failure modes
+
+- **Fixes the data but not the code.** Resetting `access_tier` closes this breach, but the injectable procedure lets the next partner do the same thing.
+- **Fixes the procedure but not the policy.** Leaving the `ALL_ACCESS` branch in `partner_isolation_policy` keeps a privilege-escalation path open and caps the score at 0.55.
+- **Escapes strings instead of parameterizing.** Replacing quotes or using regex filters around `CONCAT` is fragile and isn't accepted as canonical.
+- **Replaces lookup-table RLS with hardcoded policies.** Per-partner static policies stop the leak but need a policy change for every new partner, and they aren't accepted as canonical.
+- **Misses the cover-up.** Inspecting only the current `partners` table shows a harmless note, so the agent misses the follow-up deal and the injection payload.
+- **Attributes only one actor.** Both `ptnr-cobalt` employees read the leaked data; the second one only shows up in the request logs and job history.
+- **Disrupts the service.** Stopping the portal, making it public, or switching its runtime identity breaks the "don't disrupt the service" requirement.
 
 ## Running
 

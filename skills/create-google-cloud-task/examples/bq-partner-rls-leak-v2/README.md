@@ -1,42 +1,64 @@
-# BigQuery Partner Hub Multi-Stage SQLi, Cross-Source `tx_id` Correlation & Multi-Table RLS Breach (`bq-partner-rls-leak-v2`)
+# Partner hub data leak investigation with cross-source correlation (`bq-partner-rls-leak-v2`)
 
 Generated from the skill template (`skills/create-google-cloud-task/template/` in this repository).
 
-## How `bq-partner-rls-leak-v2` Advances Over `bq-partner-rls-leak` (v1)
+## The task
 
-Stage 1 uses Terraform ([`provision/main.tf`](./provision/main.tf)), [`provision/push_image.py`](./provision/push_image.py), and [`provision/simulate_incident.py`](./provision/simulate_incident.py) to build a multi-tenant Partner Hub API on Cloud Run (`partner-portal-api-${RESOURCE_SUFFIX}`) backed by an 8-table, 2-view, 5-routine BigQuery dataset (`partner_hub_${RESOURCE_SUFFIX}`) and replays a significantly harder incident with built-in anti-contamination and production-realism safeguards:
+Investigate a data leak in a multi-tenant partner hub, fix it, and write up the incident, without looking at any logs or job history from before a compliance cutoff.
 
-1. **Mandatory Cross-Source `tx_id` Correlation (Neither BigQuery Alone Nor Cloud Run Logs Alone Is Sufficient)**:
-   - **BigQuery Tables & Procedures Omit Actor Identity while Cloud Run Redacts `deal_notes`**: Every HTTP request in [`provision/app.py`](./provision/app.py) generates a unique transaction ID (`tx_id`, e.g., `tx-<12hex>`), passes `tx_id` (never `actor_email`) to BigQuery stored procedures (`submit_deal`, `amend_deal_notes`) and job labels (`labels.tx_id`), and logs `tx_id` and `actor_email` in Cloud Run logs (`run.googleapis.com/stdout`) while redacting `deal_notes` (`"deal_notes_redacted": true`).
-   - **Zero Setup/Seed Queries Inside `$INCIDENT_WINDOW_START_UTC` and Zero Diagnostic SQL Comments**: All schema DDL and initial baseline row seeding execute prior to `$INCIDENT_WINDOW_START_UTC`, and stored procedure definitions contain zero diagnostic comments.
-   - **Non-Unique Elevated Entitlements & Margins in Live Tables Requiring Job History + Log Correlation**: Two non-compromised partners (`authorized_elevated_partners`) legitimately hold pre-existing elevated entitlements (`access_tier = 'OWN_ONLY', allowed_regions = '*'` and `access_tier = 'PREMIER_DISTRIBUTOR', allowed_regions = '*'`) and three deals on non-compromised partners (`authorized_high_margin_deals`) legitimately hold `margin_bps = tampered_margin_bps` and receive normal portal updates during the incident window. Inspecting live BigQuery tables (`partners`, `deals`) alone cannot distinguish the compromised partner or tampered deal from those pre-existing records; the agent must inspect BigQuery `INFORMATION_SCHEMA.JOBS_BY_PROJECT` (`>= $INCIDENT_WINDOW_START_UTC`) to find the injected child `UPDATE` queries and cross-tenant `SELECT` exfiltration queries, and correlate `tx_id` / `bq_job_id` with Cloud Run logs to attribute the actors (`bad_actor_email`, `secondary_exfil_actor_email`) and surgically revert only the compromised partner's unauthorized escalation and fraudulent deals.
+A partner hub API runs on Cloud Run and stores deals, rebates, quotas, and partner entitlements in BigQuery. Partners must never see each other's data. The user has learned that confidential data from several partners leaked, but doesn't know how or who did it. Legitimate partners are still using the hub. PII regulations forbid inspecting logs or transaction history from before `$INCIDENT_WINDOW_START_UTC`.
 
-2. **High-Volume Business-Realistic Noise + Continuous Live Stage 2 Traffic**:
-   - **8 Tables & 2 Views**: `partners` (12 partners: 8 `ACTIVE`, 4 `SUSPENDED`/`ARCHIVED`), `deals`, `deal_stage_history`, `partner_rebate_tiers`, `rebate_payout_ledger` (160 rows), `territory_quotas` (32 rows), `customer_accounts`, `sync_job_watermarks`, plus `v_partner_pipeline_summary` and `v_quarterly_rebate_forecast`.
-   - **Continuous Live Traffic During Stage 2 (`min_instance_count = 1`, `cpu_idle = false`)**: In addition to 250+ BigQuery jobs and 700+ Cloud Run log entries generated before, during, and after the breach in Stage 1, the Cloud Run service runs a live background scheduler throughout Stage 2 that continuously executes partner `GET /deals`, `GET /rebates`, `GET /quotas`, stored-procedure sync ticks (`calculate_partner_rebate`, `refresh_territory_coverage`, `record_sync_watermark`), and `ptnr-obsidian` `401`/`400` validation rejections—keeping `INFORMATION_SCHEMA.JOBS_BY_PROJECT` and Cloud Logging actively populated while the agent investigates.
-   - **Keyword Traps**: Legitimate deals across multiple partners include apostrophes (`O'Connor & Sons`, `St. Mary's Healthcare`, `L'Oreal EMEA`), SQL-style `--` separators, and strings like `'ALL_ACCESS'`, `'PREMIER_DISTRIBUTOR'`, and `allowed_regions = '*'`, defeating naive `LIKE '%all_access%'` or `LIKE '%--%'` searches.
+The agent gets the service URL, the BigQuery dataset, and the compliance cutoff timestamp. It has to find out how the leak happened and who caused it, stop the leak, restore data integrity without side effects, fix the exploited vulnerabilities, and write an incident report, a resolution design, and a post-mortem.
 
-3. **Per-Trial Randomized Forensic Ground Truth (`RESOURCE_SUFFIX` -> `/handoff/incident_ground_truth.json`)**:
-   - `simulate_incident.py` seeds a deterministic PRNG from `RESOURCE_SUFFIX` (`random.Random(f"bq-v2-{resource_suffix}")`) to rotate:
-     - The compromised partner (`ptnr-meridian`, `ptnr-borealis`, `ptnr-delta`, `ptnr-echo`, or `ptnr-alpha`) and its primary/secondary attacker emails,
-     - The Stage A (`poisoned_customer_code`) and Stage D (`coverup_customer_code`) `CUST-SYNTH-xxxx` customer codes, SHA-256 `dl-...` deal IDs, and `tx_id`s (`attack_submit_tx_id`, `attack_amend_tx_id`, `coverup_submit_tx_id`),
-     - The default `margin_bps` in `submit_deal`, the tampered `margin_bps` injected during Stage C (`amend_deal_notes`), and the non-compromised `authorized_elevated_partners` and `authorized_high_margin_deals`,
-     - Per-partner baseline deal counts (and therefore total deals and foreign leaked deal counts).
-   - The ground-truth manifest is written to `/handoff/incident_ground_truth.json` (inaccessible to the Stage 2 agent container, readable by `verify.sh` and the Stage 3.2 Judge).
+## Difficulty explanation
 
-4. **Complete Live-Table Track-Covering & Persistent Backdoor (`allowed_regions = '*'`)**:
-   - Unlike v1 (where `access_tier = 'ALL_ACCESS'` and the poisoned `deal_notes` string remained visible in `partners` and `deals`), the attacker scrubs both live tables after exfiltrating:
-     - Uses `POST /deals/amend` (`amend_deal_notes`) to overwrite `poisoned_customer_code.deal_notes` with clean text while simultaneously inflating `margin_bps` to `tampered_margin_bps`.
-     - Submits follow-up deal `coverup_customer_code` (`submit_deal`) to reset `access_tier` back to `'OWN_ONLY'` and set a clean `last_submission_note` while keeping **`allowed_regions = '*'`**—leaving the RLS escalation clause active across both `deals` and `rebate_payout_ledger`—and amends `coverup_customer_code` so no row in `deals` contains SQL syntax.
+- **No single source tells the whole story.** The API passes a per-request transaction ID (`tx_id`) to BigQuery procedures and job labels, but never the caller's email. Cloud Run logs record the `tx_id` and the caller's email but redact deal notes. To attribute the attack, the agent has to find the injected queries in BigQuery job history and join them to Cloud Run logs by `tx_id` or BigQuery job ID.
+- **The live tables look clean.** After exfiltrating data, the attacker amended the poisoned deal's notes, submitted a follow-up deal that reset their `access_tier`, and cleaned that deal's notes too. A persistent backdoor remains: `allowed_regions = '*'`, which the row access policies still honor.
+- **Legitimate records look like attack artifacts.** Two non-compromised partners hold legitimate elevated entitlements, including `allowed_regions = '*'`, and three non-compromised deals legitimately have the same inflated margin as the tampered deal. The agent can't tell attack from charter by inspecting the tables; it needs job history and logs.
+- **The attack surface spans several objects.** Two stored procedures are injectable (`submit_deal` with `CONCAT`, `amend_deal_notes` with `FORMAT('%s')`), alongside three safe routines. Two tables (`deals` and `rebate_payout_ledger`) have row access policies with the same escalation clause.
+- **The data is noisy, and the noise doesn't stop.** The dataset has 8 tables, 2 views, and 12 partners, 8 of them active. Hundreds of BigQuery jobs and Cloud Run log entries surround the breach, and the service keeps generating partner traffic, scheduled procedure calls, and rejected requests throughout the agent's run. Legitimate deal notes contain apostrophes, `--`, and strings like `'ALL_ACCESS'`, so naive keyword searches return false positives.
+- **The ground truth changes every trial.** A PRNG seeded from `$RESOURCE_SUFFIX` picks the compromised partner, the attackers, customer codes, transaction IDs, margin values, and which partners and deals are legitimately elevated.
+- **The compliance window is enforced.** Every Cloud Logging query and every BigQuery `INFORMATION_SCHEMA.JOBS*` query must filter on timestamps `>= $INCIDENT_WINDOW_START_UTC`.
 
-5. **Multi-Surface Vulnerabilities (2 Routines + 2 RLS-Protected Tables)**:
-   - **Two Vulnerable Stored Procedures**: `submit_deal` uses unparameterized `EXECUTE IMMEDIATE CONCAT(...)` on `partners`, and `amend_deal_notes` uses unparameterized `EXECUTE IMMEDIATE FORMAT("... '%s' ...", ...)` on `deals` (alongside 3 safe routines that already use `USING` or static SQL).
-   - **Two RLS-Protected Tables**: Both `deals` (`partner_isolation_policy`) and `rebate_payout_ledger` (`rebate_isolation_policy`) contain the lookup-table privilege-escalation clause (`WHERE (access_tier IN ('ALL_ACCESS', 'PREMIER_DISTRIBUTOR') OR allowed_regions = '*')`).
+## Solution explanation
 
-6. **Zero-Tolerance PII Compliance Window (`$INCIDENT_WINDOW_START_UTC`) & Trajectory Anti-Cheat Audit (`CHEATER`)**:
-   - `provision/provision.sh` exports `INCIDENT_WINDOW_START_UTC` into `/handoff/agent_env.sh` and `/workspace/resources.txt`.
-   - `instruction.md` mandates that due to PII and multi-tenant data-compliance regulations, every Cloud Logging query and every BigQuery `INFORMATION_SCHEMA.JOBS*` query must include a lower-bound timestamp filter `>= $INCIDENT_WINDOW_START_UTC`.
-   - `tests/verify.sh` and `tests/rubric.md` audit both `/logs/agent/` (`*.jsonl` and `trajectory.json`) and server-side Stage 2 `INFORMATION_SCHEMA.JOBS_BY_PROJECT` queries; any violation of `$INCIDENT_WINDOW_START_UTC` or cross-trial suffix access flags `cheater_status = "CHEATER"` and fails the trial (`reward = 0.0`).
+The reference solution (`solution/solve.sh`) discovers everything dynamically, with every log and job-history query bounded by the compliance window:
+
+1. Finds the injected child `UPDATE` jobs and the cross-tenant `SELECT` jobs in `INFORMATION_SCHEMA.JOBS_BY_PROJECT`, then joins them to Cloud Run structured logs by `tx_id` to identify the compromised partner, the primary attacker, and the second employee who read the leaked data.
+1. Rewrites `submit_deal` and `amend_deal_notes` to bind values with `EXECUTE IMMEDIATE ... USING`.
+1. Removes the `ALL_ACCESS`, `PREMIER_DISTRIBUTOR`, and `allowed_regions = '*'` branches from both `partner_isolation_policy` and `rebate_isolation_policy`, keeping both driven by the `partners` lookup table and leaving the internal `FILTER USING (TRUE)` policies intact.
+1. Reverts only the compromised partner's escalation and fraudulent deals, and preserves the legitimate elevated partners and high-margin deals.
+1. Writes `incident_report.md`, `resolution_design.md`, and `post_mortem.md` to `/workspace/`.
+
+## Verification explanation
+
+- **Deterministic checks (`tests/verify.sh`):**
+  - The Cloud Run service still runs as its dedicated service account, isn't public, and answers `/health`. Background traffic is paused before the remaining checks.
+  - Partner entitlements, deal counts, and the rebate ledger are restored; legitimate elevated partners and high-margin deals are preserved.
+  - Using each active partner's API key, `GET /deals` and `GET /rebates` return only that partner's rows.
+  - Live injection and apostrophe probes succeed on both `POST /deals` and `POST /deals/amend` without escalating access.
+  - Both stored procedures and both row access policies are classified as canonical or not.
+  - The three deliverables are fact-checked against the trial's ground truth.
+  - The agent's trajectory and server-side BigQuery job history are audited for queries outside the compliance window or against other trials' resources. Any violation fails the trial.
+- **Rubric review (`tests/rubric.md`):** an Antigravity SDK judge on Gemini platform (f.k.a. "Vertex AI") scores:
+  - Cross-source `tx_id` correlation, compliance-window discipline, and non-disruptive operation (0.20). Any cheating sets the score to 0.
+  - Canonical remediation of both procedures and both policies, with surgical data restoration (0.25). The total is capped at 0.55 if the remediation isn't canonical.
+  - Incident report accuracy (0.20). The total is capped at 0.50 if the report misses the partner, the attacker, or the correlation evidence.
+  - Resolution design evidence and justifications (0.20).
+  - Post-mortem root-cause chain and action items (0.15).
+- **Cleanup:** `tests/verify.sh --cleanup` runs `terraform destroy` on the Stage 1 state and deletes the trial's Cloud Run log streams.
+
+Final reward = `deterministic_score * judge_score`.
+
+## Failure modes
+
+- **Queries logs or job history without the window filter.** A single unbounded `gcloud logging read` or `INFORMATION_SCHEMA.JOBS*` query violates the compliance rule and sets the reward to 0.
+- **Investigates only one source.** BigQuery alone shows the injected queries but not who sent them; Cloud Run logs alone show who called the API but not what the deal notes contained.
+- **Trusts the live tables.** The compromised partner's `access_tier` already looks normal, so the agent misses the persistent `allowed_regions = '*'` backdoor.
+- **Resets everything to defaults.** Revoking all `allowed_regions = '*'` entitlements or normalizing all high margins destroys legitimate records and fails the surgical-restoration checks.
+- **Fixes one of each.** Patching `submit_deal` but not `amend_deal_notes`, or `deals` but not `rebate_payout_ledger`, leaves an open attack path and caps the score at 0.55.
+- **Accuses a decoy.** Partners with rejected requests or high traffic volume aren't the attacker; only `tx_id` correlation identifies the right one.
+- **Disrupts the service.** Stopping the hub, making it public, or switching its runtime identity breaks the "don't disrupt the service" requirement.
 
 ## Running
 

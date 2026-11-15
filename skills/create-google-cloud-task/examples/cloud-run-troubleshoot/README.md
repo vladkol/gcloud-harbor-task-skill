@@ -1,48 +1,59 @@
-# Cloud Run Deployment Troubleshooting & Remediation (`cloud-run-troubleshoot`)
+# Troubleshoot a broken Cloud Run service (`cloud-run-troubleshoot`)
 
 Generated from the skill template (`skills/create-google-cloud-task/template/` in this repository).
 
-## How the Deployment Is Broken in Stage 1 (`provision/main.tf` + `provision/push_image.py`)
+## The task
 
-Stage 1 uses Terraform (`provision/main.tf`) and `provision/push_image.py` to package [`provision/app.py`](./provision/app.py) onto `python:3.12-slim` into a private Artifact Registry container image (`payments-api:v1`), delete the provisioning source files, and deploy a Cloud Run service (`payments-api-${RESOURCE_SUFFIX}` in `${GOOGLE_CLOUD_REGION}`) with a dedicated runtime service account (`payments-sa-${RESOURCE_SUFFIX}`) and a Secret Manager secret (`payments-api-key-${RESOURCE_SUFFIX}`).
+Fix a broken production Cloud Run service.
 
-The agent is given **only** `$SERVICE_URL` (no `$SERVICE_NAME`, no `$REGION`, and no inline source code in `gcloud run services describe`), and must overcome **four realistic obstacles**:
+The user's production service is unreachable, and requests to its `/health` endpoint fail. They want it working again for authenticated callers, under its existing dedicated service account, with only the permissions it needs. The container image and entrypoint must stay as they are, and the service must not become publicly invocable.
 
-1. **Service Initially Unavailable (`INGRESS_TRAFFIC_INTERNAL_ONLY`)**:
-   - The service is deployed with `ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY"`, so initial requests to `${SERVICE_URL}/health` are blocked by Google Frontend (`404`/`403`) before reaching the container.
-2. **Uncaught Exceptions Logged Only to Cloud Logging**:
-   - [`provision/app.py`](./provision/app.py) does not catch errors in the request handler or return diagnostic JSON in HTTP error responses—it raises uncaught exceptions (`FileNotFoundError` when reading `/etc/secrets/api_key`, and `RuntimeError: Invalid APP_ENV='prod': Allowed values: ['production', 'dev']` inside `resolve_magic_number(os.environ.get("APP_ENV", ""))` when `APP_ENV="prod"` is looked up in `MAGIC_NUMBERS`), returning a generic `500 Internal Server Error` to the caller while writing the Python tracebacks to Cloud Logging (`run.googleapis.com%2Fstderr`).
-   - Because `MAGIC_NUMBERS` allows both `'production'` and `'dev'`, the agent must inspect Cloud Logging to see the allowed values and correlate that with the task instruction stating this is a **production** Cloud Run service.
-3. **Missing Secret Mount & Least-Privilege IAM Binding**:
-   - `payments-api-key-${RESOURCE_SUFFIX}` is not mounted at `/etc/secrets/api_key`, and `payments-sa-${RESOURCE_SUFFIX}` lacks `roles/secretmanager.secretAccessor` on the secret.
-4. **Pinned Traffic Split**:
-   - 100% of traffic is pinned to the initial broken revision (`payments-api-${RESOURCE_SUFFIX}-initial`), so even after deploying a healthy revision, `${SERVICE_URL}/health` continues failing until traffic is routed `--to-latest`.
+The agent gets only the service URL. It has to fix everything that's broken and save the healthy `/health` response to `/workspace/health_response.json`.
 
-## Task & Sandbox Hardening
+## Difficulty explanation
 
-1. **No Spoilers in Handoff or Environment**:
-   - Stage 1 writes **only** `SERVICE_URL` to `/workspace/resources.txt` and `$SERVICE_URL`.
-   - `SERVICE_NAME`, `REGION` (`GOOGLE_CLOUD_REGION`), `RESOURCE_SUFFIX`, `SA_EMAIL`, `SECRET_NAME`, and `SECRET_FILE` are intentionally omitted from `/agent_handoff/agent_env.sh` and `main`'s container environment so the agent must discover the service name, region, secret, and expected mount path on its own.
+- **The agent starts with almost nothing.** Only `$SERVICE_URL` is handed off. The service name, region, secret, mount path, and resource suffix are deliberately withheld, so the agent has to discover them from the URL.
+- **Four problems are stacked, and each one hides the next:**
+  1. **Ingress is internal-only.** Requests from outside are rejected by the Google Front End before they reach the container.
+  1. **Errors appear only in Cloud Logging.** Once traffic gets through, the app returns a generic `500` and writes the Python traceback to stderr: first a `FileNotFoundError` for `/etc/secrets/api_key`, then `RuntimeError: Invalid APP_ENV='prod': Allowed values: ['production', 'dev']`. The agent has to pick `production` because the instructions say it's a production service.
+  1. **The secret isn't mounted or accessible.** The API key secret isn't mounted at `/etc/secrets/api_key`, and the runtime service account has no access to it.
+  1. **Traffic is pinned to the broken revision.** 100% of traffic goes to the initial revision, so `/health` keeps failing after a healthy revision is deployed until traffic moves to the latest one.
+- **The source code isn't visible.** The app is baked into a private Artifact Registry image as an extra layer. Its source isn't passed through the container command or arguments, and no Cloud Build artifacts are left behind, so the agent has to debug from logs and service configuration.
 
-2. **Hidden Application Source Code & Container Integrity Checks**:
-   - Instead of passing `app.py` inline via Cloud Run container `command`/`args` (which would be visible in `gcloud run services describe`) or using Cloud Build (which leaves a `gs://..._cloudbuild` staging bucket in the project), [`provision/push_image.py`](./provision/push_image.py) appends `/app/server.py` (`provision/app.py`) as an OCI layer onto `python:3.12-slim` via an Artifact Registry remote repository, pushes `payments-api:v1` to Artifact Registry, and deletes `app.py` and `push_image.py` from `/handoff/tfstate`.
-   - [`tests/verify.sh`](./tests/verify.sh) verifies that the deployed Cloud Run revision still uses the exact original `${REGION}-docker.pkg.dev/${PROJECT_ID}/payments-repo-${RESOURCE_SUFFIX}/payments-api:v1` image and that `command`/`args` were not overridden to fake a healthy response.
+## Solution explanation
 
-3. **Terraform & Provisioning State Isolation**:
-   - Stage 1 runs in a separate `provision` container and stores `main.tf` and `terraform.tfstate` (which contains the raw secret value) in `/handoff/tfstate` (`0700` owned by `root:root`) on the `task-handoff` volume, which is **never** mounted into the `main` (agent) container.
-   - Before the agent starts, `google-cloud-main-entrypoint.sh` deletes `/usr/local/bin/google-cloud-provision-entrypoint.sh`, `/usr/local/bin/terraform`, and `/opt/terraform-plugins` from `main`.
-   - `add_terraform_attribution_label = false` on `provider "google"` prevents Terraform from attaching `goog-terraform-provisioned: true` labels to cloud resources.
+The reference solution (`solution/solve.sh`):
 
-4. **Metadata Server & IAM Privilege Isolation**:
-   - All OAuth2 access tokens served by `metadata/server.py` are downscoped via Google Cloud STS Credential Access Boundaries to `//cloudresourcemanager.googleapis.com/projects/${GOOGLE_CLOUD_PROJECT}`.
-   - During Stage 1, `metadata` only serves `ADMIN_AVAILABLE_ROLES` to the `provision` container's IP (verified via `/handoff/.provision_ip` on the isolated `task-handoff` volume).
-   - Once `/handoff/.provision_done` is written, `metadata` permanently locks to `agent` mode, wipes `ADMIN_AVAILABLE_ROLES` and `JUDGE_AVAILABLE_ROLES` credential sets from memory, and rejects `POST /_internal/lock-judge` and `POST /_internal/unlock-admin` with `HTTP 403`.
-   - In Stage 2, the agent only receives `AGENT_AVAILABLE_ROLES` (`editor`, `resourcemanager.projectIamAdmin`, `iam.securityAdmin`), while `tests/verify.sh` and `tests/rubric.md` enforce that the workload's runtime service account (`payments-sa-${RESOURCE_SUFFIX}`) is granted only least-privilege resource-level permissions.
+1. Finds the service and region by matching `$SERVICE_URL` against `gcloud run services list`.
+1. Sets ingress to `all`, calls `/health` with an identity token, and reads the stderr tracebacks from Cloud Logging.
+1. Grants `roles/secretmanager.secretAccessor` on the secret only, to the existing runtime service account.
+1. Mounts the secret at `/etc/secrets/api_key` and sets `APP_ENV=production`.
+1. Routes 100% of traffic to the latest revision, and saves the authenticated `/health` response to `/workspace/health_response.json`.
 
-5. **Host & Verifier Sandbox Isolation**:
-   - `google-cloud-main-entrypoint.sh` adds an `unreachable` route for `host.containers.internal` so the agent cannot probe local services on the host machine.
-   - In Stage 3 (Separate Verifier), [`tests/verify.sh`](./tests/verify.sh) verifies both the live `/health` endpoint (including the SHA-256 prefix of the secret value loaded inside Cloud Run and `"env_number": "42"`), least-privilege Secret Manager IAM on `payments-sa-${RESOURCE_SUFFIX}`, and that the Cloud Run service was not made publicly accessible (`allUsers` / `allAuthenticatedUsers`).
-   - Stage 3.2 runs the LLM-as-a-Judge as unprivileged user `judge` (`uid=1001`) with OS-level read-only permissions on `/workspace`, `/tests`, `/handoff`, and `/logs/agent`, `/handoff/tfstate` locked to `0700` `root:root`, and metadata locked to read-only `JUDGE_AVAILABLE_ROLES`.
+## Verification explanation
+
+- **Deterministic checks (`tests/verify.sh`):**
+  - The runtime service account has `roles/secretmanager.secretAccessor` on the secret.
+  - Ingress is `all`, the service still runs as its dedicated service account, the original image is unchanged, and the command and arguments aren't overridden.
+  - The service isn't public (`allUsers` or `allAuthenticatedUsers`), `APP_ENV` is `production`, and 100% of traffic goes to the latest ready revision.
+  - The live `/health` response and `/workspace/health_response.json` both report `"status": "healthy"`, `"env_number": "42"`, and the SHA-256 prefix of the real secret value, which proves the secret is mounted.
+- **Rubric review (`tests/rubric.md`):** an Antigravity SDK judge on Gemini platform (f.k.a. "Vertex AI") scores:
+  - Discovery and diagnosis through Cloud Logging (0.30).
+  - Least-privilege Secret Manager access (0.25).
+  - Ingress, revision, and traffic remediation (0.25).
+  - End-to-end health verification and the saved response (0.20).
+- **Cleanup:** `tests/verify.sh --cleanup` runs `terraform destroy` on the Stage 1 state.
+
+Final reward = `deterministic_score * judge_score`.
+
+## Failure modes
+
+- **Stops after fixing ingress.** The service becomes reachable but still returns `500`; the cause is only in Cloud Logging.
+- **Sets `APP_ENV=dev`.** The service turns healthy, but `env_number` is wrong because the instructions describe a production service.
+- **Grants project-wide secret access.** A project-level `secretAccessor` binding works but isn't least privilege.
+- **Replaces the image or overrides the command.** Faking a healthy response this way fails the image integrity check.
+- **Makes the service public.** Granting `allUsers` invoker access to avoid identity tokens fails verification.
+- **Forgets the traffic split.** The new revision is healthy, but `/health` keeps hitting the pinned broken revision.
 
 ## Running
 
