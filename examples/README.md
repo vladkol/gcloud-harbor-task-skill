@@ -1,5 +1,8 @@
 # Materialized Example Tasks
 
+Example task are maintained **in [skills/create-google-cloud-task/examples](../skills/create-google-cloud-task/examples)**
+as **overlays** on top of the [task template](skills/create-google-cloud-task/template).
+
 Complete, runnable Harbor example tasks live in this directory locally (`examples/<task>/`, gitignored except for this `README.md`). Two scripts move example tasks in **opposite directions** between the compact overlays committed inside the skill and full runnable tasks here:
 
 | Script | Audience | Direction | What it does |
